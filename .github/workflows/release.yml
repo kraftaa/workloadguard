@@ -1,0 +1,37 @@
+name: Release
+
+# Ordinary pushes do not run this workflow. Push a tag such as v0.3.0 only
+# when a feature is ready to publish.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # musl + rustls produces one static file with no system library requirements.
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Package
+        run: |
+          name="workloadguard-${GITHUB_REF_NAME}-x86_64-linux"
+          bin=target/x86_64-unknown-linux-musl/release/workloadguard
+          "$bin" --version
+          file "$bin" | grep -q "static" || { file "$bin"; exit 1; }
+          mkdir dist && cp "$bin" dist/
+          tar -C dist -czf "$name.tar.gz" workloadguard
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" workloadguard-*.tar.gz* \
+            --title "$GITHUB_REF_NAME" --generate-notes
