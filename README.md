@@ -10,6 +10,8 @@ This repository is an MVP. It implements:
 - least-slack-first, dependency-aware scheduling with workload priority as a tiebreaker;
 - transactional SQL execution, per-task advisory locks, and completion checkpoints in the destination;
 - interruption and resume by run ID;
+- year, month, and id-range partitions, each committed in its own transaction;
+- optional per-task profiling of postgres_fdw copies (where each copy spends its time);
 - observe-only operation and JSON/HTML reports.
 
 It does not cancel running SQL, rewrite arbitrary SQL, provide cross-query source snapshots, or call CloudWatch directly. For Aurora, expose approved CloudWatch values through your metric bridge/custom scalar functions or supply a timestamped pressure snapshot. Do not treat the sample thresholds as production recommendations.
@@ -43,6 +45,65 @@ Workload SQL is trusted, reviewed input. Year-partitioned SQL may use only these
 ```
 
 They are rendered as quoted ISO date literals. Each task and its checkpoint commit in the same destination transaction. SQL should therefore stage or publish data only in a transactionally safe, idempotent way. Per-task PostgreSQL advisory locks prevent concurrent runs from modifying the same partition while still allowing independent partitions to run concurrently.
+
+## Partitions
+
+```yaml
+partitions: { type: year, start: 2020, end: 2025 }               # dates, end exclusive
+partitions: { type: month, start: "2024-01", end: "2025-01" }    # dates, end exclusive
+partitions: { type: id_range, start: 1, end: 110000001, step: 5000000 }
+```
+
+Year and month partitions render `{{partition_start}}`/`{{partition_end}}` as quoted dates;
+`id_range` renders them as bare integers, so `WHERE id >= {{partition_start}} AND id < {{partition_end}}`
+works directly. Each piece commits on its own, which keeps a postgres_fdw remote transaction
+short (under the source's `idle_in_transaction_session_timeout`) and bounds local temp usage.
+`id_range` bounds are fixed in the config; set `end` above the source's current `max(id)`.
+
+## Finding the postgres_fdw bottleneck
+
+```yaml
+profile:
+  enabled: true
+  sample_interval_ms: 1000
+```
+
+With profiling on, each task's destination session sets `postgres_fdw.application_name` to
+`wg:<local pid>`, and a sampler reads `pg_stat_activity` on both sides every interval. The HTML
+report then has one row per task with rows/s, how its time split on each side, and a one-line
+reading:
+
+| Destination session | Source session | Meaning |
+|---|---|---|
+| `waiting_on_remote` | `cpu` | Source is reading and converting rows: the source is the limit |
+| `waiting_on_remote` | `blocked_sending` | The link's bandwidth is the limit |
+| `waiting_on_remote` | `waiting_for_fetch` | Round trips: per-FETCH latency (a larger `fetch_size` helps) |
+| `cpu` | `waiting_for_fetch` | Destination is converting/inserting rows; the source is idle between FETCHes |
+| `wal_write`, `disk_io` | `waiting_for_fetch` | Destination disk writes are the limit |
+
+When the destination is the limit and its CPU is not saturated, running more id-range pieces at
+once (`max_concurrency`) is the lever; when the source is the limit, it is not.
+
+Requirements and caveats:
+
+- The `source.connection` must reach the **same instance** the FDW server points at. An Aurora
+  `cluster-ro` endpoint can send the sampler and the FDW connection to different readers; use the
+  reader's instance endpoint for both. Sessions the sampler can't find show as `not_connected`.
+- The source role needs `pg_read_all_stats` (or the same role as the FDW user mapping) to see
+  other sessions' wait events; otherwise they show as `not_visible`.
+- `postgres_fdw.application_name` needs PostgreSQL 15+ on the destination. The name is read when
+  the FDW connection opens, so it applies to connections opened by WorkloadGuard's own sessions.
+- Wait events are samples, not a trace. Tasks shorter than three samples are not diagnosed.
+- CPU contention (several pieces on too few vCPUs) shows as `cpu`, not as a wait. Compare a
+  piece's rows/s alone vs. alongside others to see it.
+
+`benchmarks/fdw-profile.yaml` runs this against a postgres_fdw loopback in the Docker fixture:
+
+```bash
+docker compose -f benchmarks/docker-compose.yml up -d --wait
+cargo run -- --config benchmarks/fdw-profile.yaml run
+open benchmarks/.runs/<run id>/report.html
+```
 
 ## Commands
 

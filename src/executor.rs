@@ -1,13 +1,19 @@
 use std::{
     fs,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
-use crate::{checkpoint, scheduler::Task};
+use crate::{
+    checkpoint,
+    profile::{APP_NAME_PREFIX, Profiler, TaskProfile},
+    scheduler::Task,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskResult {
@@ -16,12 +22,17 @@ pub struct TaskResult {
     pub duration_ms: u64,
     #[serde(default)]
     pub skipped_checkpointed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<TaskProfile>,
 }
 
 #[derive(Clone)]
 pub struct Executor {
     pool: PgPool,
     statement_timeout: Duration,
+    profiler: Option<Arc<Profiler>>,
 }
 
 impl Executor {
@@ -42,7 +53,12 @@ impl Executor {
         Ok(Self {
             pool,
             statement_timeout: Duration::from_secs(statement_timeout_seconds),
+            profiler: None,
         })
+    }
+    pub fn with_profiler(mut self, profiler: Arc<Profiler>) -> Self {
+        self.profiler = Some(profiler);
+        self
     }
     pub fn pool(&self) -> &PgPool {
         &self.pool
@@ -68,17 +84,31 @@ impl Executor {
                 rows_affected: 0,
                 duration_ms: 0,
                 skipped_checkpointed: true,
+                started_at: None,
+                profile: None,
             });
         }
         sqlx::query("SELECT set_config('statement_timeout', $1, true)")
             .bind(format!("{}ms", self.statement_timeout.as_millis()))
             .execute(&mut *tx)
             .await?;
+        if let Some(profiler) = &self.profiler {
+            // Session-level so a postgres_fdw connection opened later in this session (it
+            // reads the setting when it connects, then is cached) carries the same name.
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx)
+                .await?;
+            sqlx::query("SELECT set_config('postgres_fdw.application_name', $1, false)")
+                .bind(format!("{APP_NAME_PREFIX}{pid}"))
+                .execute(&mut *tx)
+                .await?;
+            profiler.register(&task.id, pid);
+        }
+        let started_at = Utc::now();
         let started = Instant::now();
-        let result = sqlx::query(&sql)
-            .execute(&mut *tx)
-            .await
-            .with_context(|| format!("execute task {}", task.id))?;
+        let result = sqlx::query(&sql).execute(&mut *tx).await;
+        let profile = self.profiler.as_ref().and_then(|p| p.finish(&task.id));
+        let result = result.with_context(|| format!("execute task {}", task.id))?;
         let duration_ms = started.elapsed().as_millis() as u64;
         checkpoint::record(
             &mut tx,
@@ -95,6 +125,8 @@ impl Executor {
             rows_affected: result.rows_affected(),
             duration_ms,
             skipped_checkpointed: false,
+            started_at: Some(started_at),
+            profile,
         })
     }
 }
@@ -114,9 +146,18 @@ fn render(template: &str, task: &Task) -> Result<String> {
     let has_tokens = sql.contains("{{partition_start}}") || sql.contains("{{partition_end}}");
     match (&task.partition_start, &task.partition_end) {
         (Some(start), Some(end)) => {
+            let literal = |v: &str| -> Result<String> {
+                if task.numeric_partition {
+                    Ok(v.parse::<i64>()
+                        .with_context(|| format!("{} has a non-integer bound {v:?}", task.id))?
+                        .to_string())
+                } else {
+                    Ok(sql_literal(v))
+                }
+            };
             sql = sql
-                .replace("{{partition_start}}", &sql_literal(start))
-                .replace("{{partition_end}}", &sql_literal(end));
+                .replace("{{partition_start}}", &literal(start)?)
+                .replace("{{partition_end}}", &literal(end)?);
         }
         (None, None) if has_tokens => bail!(
             "{} uses partition placeholders but has no partition",
@@ -158,6 +199,7 @@ mod tests {
             deadline_at: Utc::now(),
             priority: 1,
             depends_on: vec![],
+            numeric_partition: false,
         }
     }
     #[test]
@@ -166,6 +208,23 @@ mod tests {
             render("SELECT {{partition_start}}, {{partition_end}}", &task()).unwrap(),
             "SELECT '2024-01-01', '2025-01-01'"
         );
+    }
+    #[test]
+    fn renders_id_range_unquoted() {
+        let mut t = task();
+        t.partition_start = Some("0".into());
+        t.partition_end = Some("1000".into());
+        t.numeric_partition = true;
+        assert_eq!(
+            render(
+                "WHERE id >= {{partition_start}} AND id < {{partition_end}}",
+                &t
+            )
+            .unwrap(),
+            "WHERE id >= 0 AND id < 1000"
+        );
+        t.partition_end = Some("1; DROP TABLE x".into());
+        assert!(render("{{partition_end}}", &t).is_err());
     }
     #[test]
     fn rejects_unknown_token() {

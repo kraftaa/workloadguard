@@ -19,6 +19,7 @@ use workloadguard::{
     controller::Controller,
     executor::{Executor, TaskResult, validate_task_sql},
     metrics::{PostgresCollector, PressureCollector, PressureSnapshot, StaticCollector},
+    profile::Profiler,
     reporting::{self, RunReport},
     scheduler,
 };
@@ -271,14 +272,39 @@ async fn run(config: Config, metrics_file: Option<&Path>, resume_id: Option<Stri
     }
     report.task_ids = current_task_ids;
     report.manifest_fingerprint = Some(current_fingerprint);
-    let executor = Arc::new(
-        Executor::connect(
-            &config.destination.connection,
-            config.execution.max_concurrency,
-            config.execution.statement_timeout_seconds,
-        )
-        .await?,
-    );
+    let mut executor = Executor::connect(
+        &config.destination.connection,
+        config.execution.max_concurrency,
+        config.execution.statement_timeout_seconds,
+    )
+    .await?;
+    let sampler = if config.profile.enabled {
+        let profiler = Arc::new(
+            Profiler::connect(&config.destination.connection, &config.source.connection).await?,
+        );
+        executor = executor.with_profiler(profiler.clone());
+        let interval = Duration::from_millis(config.profile.sample_interval_ms);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            // A slow sample must not trigger a catch-up burst that over-weights one moment.
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut warned = false;
+            loop {
+                ticker.tick().await;
+                match profiler.sample().await {
+                    Ok(()) => warned = false,
+                    Err(err) if !warned => {
+                        warn!(error=%err, "profile sample failed; continuing");
+                        warned = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    let executor = Arc::new(executor);
     let prior = checkpoint::completed(executor.pool(), &run_id).await?;
     let mut completed: HashSet<String> = prior.iter().map(|c| c.task_id.clone()).collect();
     let task_ids: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
@@ -383,6 +409,9 @@ async fn run(config: Config, metrics_file: Option<&Path>, resume_id: Option<Stri
             "interrupted"
         }
         .into();
+    }
+    if let Some(sampler) = sampler {
+        sampler.abort();
     }
     report.finished_at = Some(Utc::now());
     report.completed_tasks = completed.len();

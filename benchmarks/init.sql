@@ -25,3 +25,35 @@ SELECT id,
        (id % 10000)::numeric / 100
 FROM generate_series(1, 10000) AS id;
 
+
+-- postgres_fdw loopback for the profiling fixture (benchmarks/fdw-profile.yaml).
+CREATE EXTENSION postgres_fdw;
+CREATE SERVER loopback FOREIGN DATA WRAPPER postgres_fdw
+    OPTIONS (host 'localhost', port '5432', dbname 'workloadguard');
+CREATE USER MAPPING FOR postgres SERVER loopback
+    OPTIONS (user 'postgres', password 'postgres');
+
+CREATE TABLE fixture_source.events (
+    id bigint PRIMARY KEY,
+    created_at timestamptz NOT NULL,
+    kind text NOT NULL,
+    payload jsonb NOT NULL
+);
+INSERT INTO fixture_source.events
+SELECT id,
+       timestamptz '2024-01-01' + id * interval '1 second',
+       (ARRAY['view', 'click', 'quote', 'order'])[1 + id % 4],
+       jsonb_build_object('n', id, 'tag', md5(id::text))
+FROM generate_series(1, 2000000) AS id;
+
+-- Declared explicitly: IMPORT FOREIGN SCHEMA would connect, and during initdb the
+-- server accepts only socket connections.
+CREATE SCHEMA foreign_source;
+CREATE FOREIGN TABLE foreign_source.events (
+    id bigint NOT NULL,
+    created_at timestamptz NOT NULL,
+    kind text NOT NULL,
+    payload jsonb NOT NULL
+) SERVER loopback OPTIONS (schema_name 'fixture_source', table_name 'events');
+
+CREATE TABLE staging.events (LIKE fixture_source.events);
