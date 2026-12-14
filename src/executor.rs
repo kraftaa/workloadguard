@@ -1,0 +1,159 @@
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+
+use crate::{checkpoint, scheduler::Task};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskResult {
+    pub task_id: String,
+    pub rows_affected: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone)]
+pub struct Executor {
+    pool: PgPool,
+    statement_timeout: Duration,
+}
+
+impl Executor {
+    pub async fn connect(
+        dsn: &str,
+        max_connections: usize,
+        statement_timeout_seconds: u64,
+    ) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections as u32 + 1)
+            .acquire_timeout(Duration::from_secs(15))
+            .connect(dsn)
+            .await
+            .context("connect to destination PostgreSQL")?;
+        checkpoint::ensure_schema(&pool)
+            .await
+            .context("initialize checkpoint schema")?;
+        Ok(Self {
+            pool,
+            statement_timeout: Duration::from_secs(statement_timeout_seconds),
+        })
+    }
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub async fn execute(&self, run_id: &str, task: &Task) -> Result<TaskResult> {
+        let template = fs::read_to_string(&task.sql_file)
+            .with_context(|| format!("read {}", task.sql_file))?;
+        let sql = render(&template, task)?;
+        let mut tx = self.pool.begin().await?;
+        let lock_key = advisory_key(&task.id);
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !locked {
+            bail!("another run holds the partition lock for {}", task.id);
+        }
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{}ms", self.statement_timeout.as_millis()))
+            .execute(&mut *tx)
+            .await?;
+        let started = Instant::now();
+        let result = sqlx::query(&sql)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("execute task {}", task.id))?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        checkpoint::record(
+            &mut tx,
+            run_id,
+            &task.id,
+            &task.workload,
+            result.rows_affected() as i64,
+            duration_ms as i64,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(TaskResult {
+            task_id: task.id.clone(),
+            rows_affected: result.rows_affected(),
+            duration_ms,
+        })
+    }
+}
+
+fn render(template: &str, task: &Task) -> Result<String> {
+    let mut sql = template.to_string();
+    let has_tokens = sql.contains("{{partition_start}}") || sql.contains("{{partition_end}}");
+    match (&task.partition_start, &task.partition_end) {
+        (Some(start), Some(end)) => {
+            sql = sql
+                .replace("{{partition_start}}", &sql_literal(start))
+                .replace("{{partition_end}}", &sql_literal(end));
+        }
+        (None, None) if has_tokens => bail!(
+            "{} uses partition placeholders but has no partition",
+            task.id
+        ),
+        (None, None) => {}
+        _ => bail!("{} has an incomplete partition", task.id),
+    }
+    if sql.contains("{{") {
+        bail!("{} contains an unsupported template token", task.id);
+    }
+    Ok(sql)
+}
+
+fn sql_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+fn advisory_key(name: &str) -> i64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    fn task() -> Task {
+        Task {
+            id: "x:2024".into(),
+            workload: "x".into(),
+            sql_file: "x".into(),
+            partition_start: Some("2024-01-01".into()),
+            partition_end: Some("2025-01-01".into()),
+            estimated_seconds: 1,
+            deadline_at: Utc::now(),
+            priority: 1,
+            depends_on: vec![],
+        }
+    }
+    #[test]
+    fn safely_renders_partition() {
+        assert_eq!(
+            render("SELECT {{partition_start}}, {{partition_end}}", &task()).unwrap(),
+            "SELECT '2024-01-01', '2025-01-01'"
+        );
+    }
+    #[test]
+    fn rejects_unknown_token() {
+        assert!(render("SELECT {{oops}}", &task()).is_err());
+    }
+    #[test]
+    fn accepts_non_partitioned_sql() {
+        let mut t = task();
+        t.partition_start = None;
+        t.partition_end = None;
+        assert_eq!(render("SELECT 1", &t).unwrap(), "SELECT 1");
+    }
+}

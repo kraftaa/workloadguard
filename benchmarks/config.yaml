@@ -1,0 +1,44 @@
+version: 1
+source:
+  connection: postgres://postgres:postgres@127.0.0.1:55432/workloadguard
+  provider: postgres
+  metrics:
+    cpu_percent_query: "SELECT 25.0::float8"
+    replication_lag_seconds_query: "SELECT 0.0::float8"
+destination:
+  connection: postgres://postgres:postgres@127.0.0.1:55432/workloadguard
+protection:
+  cpu_target_percent: 60
+  cpu_hard_limit_percent: 80
+  max_replication_lag_seconds: 10
+  max_extraction_connections: 4
+  max_metrics_age_seconds: 30
+  fail_closed: true
+  active_sessions_target: 20
+execution:
+  deadline_minutes: 5
+  min_concurrency: 1
+  max_concurrency: 4
+  initial_concurrency: 2
+  cooldown_seconds: 0
+  metrics_interval_seconds: 1
+  statement_timeout_seconds: 30
+workloads:
+  - name: customers
+    sql_file: sql/customers.sql
+    priority: high
+    estimated_seconds: 1
+  - name: orders
+    sql_file: sql/orders.sql
+    priority: normal
+    estimated_seconds_per_partition: 1
+    immutable: true
+    depends_on: [customers]
+    partitions:
+      type: year
+      start: 2020
+      end: 2025
+report:
+  formats: [json, html]
+  directory: .runs
+

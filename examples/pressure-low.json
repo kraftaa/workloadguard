@@ -1,0 +1,11 @@
+{
+  "observed_at": "now",
+  "cpu_percent": 25.0,
+  "replication_lag_seconds": 0.5,
+  "read_latency_ms": 1.2,
+  "active_sessions": 3,
+  "waiting_sessions": 0,
+  "total_connections": 10,
+  "max_connections": 100
+}
+

@@ -1,0 +1,333 @@
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use chrono::{Duration as ChronoDuration, Utc};
+use clap::{Parser, Subcommand};
+use tokio::task::JoinSet;
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+use workloadguard::{
+    checkpoint,
+    config::Config,
+    controller::Controller,
+    executor::{Executor, TaskResult},
+    metrics::{PostgresCollector, PressureCollector, PressureSnapshot, StaticCollector},
+    reporting::{self, RunReport},
+    scheduler,
+};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+    #[arg(long, global = true, default_value = "config.yaml")]
+    config: PathBuf,
+    /// Read a PressureSnapshot JSON file instead of connecting to the source.
+    #[arg(long, global = true)]
+    metrics_file: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Validate configuration, SQL files, and dependency graph.
+    Validate,
+    /// Collect and display a source pressure snapshot.
+    Inspect,
+    /// Record controller recommendations without executing SQL.
+    Observe {
+        /// Number of observations; 0 continues until Ctrl-C.
+        #[arg(long, default_value_t = 1)]
+        iterations: u32,
+    },
+    /// Show expanded tasks, ordering, slack, and feasibility.
+    Plan,
+    /// Execute the configured workload.
+    Run,
+    /// Resume an interrupted run using durable destination checkpoints.
+    Resume {
+        #[arg(long)]
+        run_id: String,
+    },
+    /// Print the JSON report for a run.
+    Report {
+        #[arg(long)]
+        run_id: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_target(false)
+        .compact()
+        .init();
+    let cli = Cli::parse();
+    let config = Config::load(&cli.config)?;
+    match cli.command {
+        Command::Validate => println!(
+            "valid: {} workloads, max concurrency {}",
+            config.workloads.len(),
+            config.execution.max_concurrency
+        ),
+        Command::Inspect => println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &collector(&config, cli.metrics_file.as_deref())
+                    .await?
+                    .collect()
+                    .await?
+            )?
+        ),
+        Command::Observe { iterations } => {
+            observe(config, cli.metrics_file.as_deref(), iterations).await?
+        }
+        Command::Plan => print_plan(&config),
+        Command::Run => run(config, cli.metrics_file.as_deref(), None).await?,
+        Command::Resume { run_id } => {
+            run(config, cli.metrics_file.as_deref(), Some(run_id)).await?
+        }
+        Command::Report { run_id } => println!(
+            "{}",
+            serde_json::to_string_pretty(&reporting::load(&config.report_dir(), &run_id)?)?
+        ),
+    }
+    Ok(())
+}
+
+async fn collector(config: &Config, file: Option<&Path>) -> Result<Box<dyn PressureCollector>> {
+    if let Some(path) = file {
+        let mut value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(path).with_context(|| format!("read {}", path.display()))?,
+        )
+        .context("parse pressure snapshot JSON")?;
+        if value.get("observed_at").and_then(|v| v.as_str()) == Some("now") {
+            value["observed_at"] = serde_json::Value::String(Utc::now().to_rfc3339());
+        }
+        let snapshot: PressureSnapshot =
+            serde_json::from_value(value).context("validate pressure snapshot JSON")?;
+        Ok(Box::new(StaticCollector(snapshot)))
+    } else {
+        Ok(Box::new(
+            PostgresCollector::connect(config.source.clone()).await?,
+        ))
+    }
+}
+
+fn print_plan(config: &Config) {
+    let now = Utc::now();
+    let mut tasks = scheduler::expand(config, now);
+    tasks.sort_by_key(|t| (t.slack_seconds(now), -t.priority, t.id.clone()));
+    println!(
+        "{:<28} {:>9} {:>10}  DEPENDS ON",
+        "TASK", "ESTIMATE", "SLACK"
+    );
+    for t in &tasks {
+        println!(
+            "{:<28} {:>7}s {:>8}s  {}",
+            t.id,
+            t.estimated_seconds,
+            t.slack_seconds(now),
+            if t.depends_on.is_empty() {
+                "-".into()
+            } else {
+                t.depends_on.join(",")
+            }
+        );
+    }
+    let projected =
+        scheduler::projected_completion_seconds(&tasks, config.execution.initial_concurrency)
+            .unwrap();
+    println!(
+        "\n{} tasks · projected lower-bound {}s at concurrency {} · deadline {}s",
+        tasks.len(),
+        projected,
+        config.execution.initial_concurrency,
+        config.execution.deadline_minutes * 60
+    );
+    if projected > config.execution.deadline_minutes * 60 {
+        println!("WARNING: estimated workload is not feasible at initial concurrency");
+    }
+}
+
+async fn observe(config: Config, metrics_file: Option<&Path>, iterations: u32) -> Result<()> {
+    let collector = collector(&config, metrics_file).await?;
+    let started = Utc::now();
+    let tasks = scheduler::expand(&config, started);
+    let deadline = started + ChronoDuration::minutes(config.execution.deadline_minutes as i64);
+    let run_id = format!("observe-{}", Uuid::new_v4());
+    let mut report = RunReport::new(run_id, "observe", started, deadline, tasks.len());
+    let mut controller = Controller::new(config.protection.clone(), config.execution.clone());
+    let mut count = 0;
+    loop {
+        let metrics = collector.collect().await?;
+        let decision = controller.evaluate(&metrics, Utc::now());
+        let projected =
+            scheduler::projected_completion_seconds(&tasks, decision.allowed_concurrency);
+        report.deadline_at_risk =
+            projected.is_none_or(|s| Utc::now() + ChronoDuration::seconds(s as i64) > deadline);
+        println!(
+            "{} limit={} reason={:?} deadline_risk={}",
+            metrics.observed_at.to_rfc3339(),
+            decision.allowed_concurrency,
+            decision.reason,
+            report.deadline_at_risk
+        );
+        report.metrics.push(metrics);
+        report.decisions.push(decision);
+        reporting::write(&report, &config.report_dir(), &config.report.formats)?;
+        count += 1;
+        if iterations != 0 && count >= iterations {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(Duration::from_secs(config.execution.metrics_interval_seconds)) => {}
+        }
+    }
+    report.status = "observed".into();
+    report.finished_at = Some(Utc::now());
+    let paths = reporting::write(&report, &config.report_dir(), &config.report.formats)?;
+    for path in paths {
+        println!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
+async fn run(config: Config, metrics_file: Option<&Path>, resume_id: Option<String>) -> Result<()> {
+    let collector = collector(&config, metrics_file).await?;
+    let existing = resume_id
+        .as_deref()
+        .map(|id| reporting::load(&config.report_dir(), id))
+        .transpose()?;
+    let started = existing.as_ref().map_or_else(Utc::now, |r| r.started_at);
+    let tasks = scheduler::expand(&config, started);
+    let run_id = resume_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let deadline = existing.as_ref().map_or_else(
+        || started + ChronoDuration::minutes(config.execution.deadline_minutes as i64),
+        |r| r.deadline_at,
+    );
+    let mut report = existing
+        .unwrap_or_else(|| RunReport::new(run_id.clone(), "run", started, deadline, tasks.len()));
+    report.status = "running".into();
+    report.finished_at = None;
+    if report.total_tasks != tasks.len() {
+        bail!(
+            "manifest changed since run {run_id}: report has {} tasks, current config has {}",
+            report.total_tasks,
+            tasks.len()
+        );
+    }
+    let executor = Arc::new(
+        Executor::connect(
+            &config.destination.connection,
+            config.execution.max_concurrency,
+            config.execution.statement_timeout_seconds,
+        )
+        .await?,
+    );
+    let prior = checkpoint::completed(executor.pool(), &run_id).await?;
+    let mut completed: HashSet<String> = prior.iter().map(|c| c.task_id.clone()).collect();
+    let task_ids: HashSet<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+    if let Some(unknown) = completed.iter().find(|id| !task_ids.contains(id.as_str())) {
+        bail!("checkpoint {unknown} does not exist in the current manifest");
+    }
+    report.completed_tasks = completed.len();
+    let mut controller = Controller::new(config.protection.clone(), config.execution.clone());
+    let mut running = HashSet::new();
+    let mut joins: JoinSet<(String, Result<TaskResult>)> = JoinSet::new();
+    let mut stop_requested = false;
+
+    while completed.len() < tasks.len() {
+        if Utc::now() >= deadline {
+            report.deadline_at_risk = true;
+            report.status = "deadline_exceeded".into();
+            break;
+        }
+        if !stop_requested {
+            let metrics = collector.collect().await?;
+            let decision = controller.evaluate(&metrics, Utc::now());
+            report.metrics.push(metrics);
+            report.decisions.push(decision.clone());
+            let slots = decision.allowed_concurrency.saturating_sub(running.len());
+            for task in scheduler::ready(&tasks, &completed, &running, Utc::now())
+                .into_iter()
+                .take(slots)
+            {
+                let task = task.clone();
+                running.insert(task.id.clone());
+                let executor = executor.clone();
+                let id = run_id.clone();
+                info!(task=%task.id, "admitted task");
+                joins.spawn(async move {
+                    let task_id = task.id.clone();
+                    (task_id, executor.execute(&id, &task).await)
+                });
+            }
+        }
+
+        reporting::write(&report, &config.report_dir(), &config.report.formats)?;
+        if running.is_empty() {
+            if controller.allowed() == 0 {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(config.execution.metrics_interval_seconds)) => {}
+                }
+                continue;
+            }
+            let ready = scheduler::ready(&tasks, &completed, &running, Utc::now());
+            if ready.is_empty() {
+                bail!("no runnable tasks remain; dependency state is inconsistent");
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c(), if !stop_requested => { warn!("shutdown requested; waiting for active transactions"); stop_requested = true; }
+            result = joins.join_next(), if !running.is_empty() => {
+                if let Some(result) = result {
+                    let (task_id, result) = result.context("task worker panicked")?; running.remove(&task_id);
+                    match result {
+                        Ok(task_result) => { completed.insert(task_id.clone()); report.completed_tasks = completed.len(); report.task_results.push(task_result); info!(task=%task_id, "task complete"); }
+                        Err(err) => { error!(task=%task_id, error=%err, "task failed"); report.errors.push(format!("{task_id}: {err:#}")); report.status = "failed".into(); stop_requested = true; }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(config.execution.metrics_interval_seconds)), if !running.is_empty() => {}
+        }
+        if stop_requested && running.is_empty() {
+            break;
+        }
+    }
+    if report.status == "running" {
+        report.status = if completed.len() == tasks.len() {
+            "completed"
+        } else {
+            "interrupted"
+        }
+        .into();
+    }
+    report.finished_at = Some(Utc::now());
+    report.completed_tasks = completed.len();
+    let paths = reporting::write(&report, &config.report_dir(), &config.report.formats)?;
+    println!(
+        "run {}: {} ({}/{})",
+        run_id,
+        report.status,
+        completed.len(),
+        tasks.len()
+    );
+    for path in paths {
+        println!("wrote {}", path.display());
+    }
+    if report.status == "failed" {
+        bail!("one or more tasks failed; resume with --run-id {run_id}");
+    }
+    Ok(())
+}
