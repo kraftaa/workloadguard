@@ -1,7 +1,7 @@
 //! Wait-event sampling for running tasks.
 //!
-//! Each task's destination session sets `postgres_fdw.application_name` to `wg:<local pid>`,
-//! so the postgres_fdw connection it opens on the source can be matched back to the task.
+//! Each task's destination session sets `postgres_fdw.application_name` to
+//! `wg:<run tag>:<local pid>`, so the postgres_fdw connection it opens on the source can be matched back to the task.
 //! Sampling `pg_stat_activity` on both sides at a fixed interval shows where a copy spends
 //! its time: remote reading/sending, the link, local conversion/insert, or local writes.
 
@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
 /// Prefix of the `application_name` the source sees for a task's postgres_fdw connection.
+/// The full name is `wg:<run tag>:<local pid>`; the run tag keeps concurrent runs against a
+/// shared source from matching each other's sessions.
 pub const APP_NAME_PREFIX: &str = "wg:";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,8 +100,21 @@ pub fn classify_remote(
     }
 }
 
+/// Below this many samples a verdict is marked low confidence: wait events are point
+/// samples, and a short task's split moves noticeably between identical runs.
+pub const CONFIDENT_SAMPLES: u32 = 30;
+
 /// One-line, plain-language reading of where the task spent its time.
 pub fn diagnose(p: &TaskProfile) -> String {
+    let verdict = read_waits(p);
+    if p.samples >= 3 && p.samples < CONFIDENT_SAMPLES {
+        format!("{verdict} (low confidence: {} samples)", p.samples)
+    } else {
+        verdict
+    }
+}
+
+fn read_waits(p: &TaskProfile) -> String {
     if p.samples < 3 {
         return format!("too short to diagnose ({} samples)", p.samples);
     }
@@ -171,6 +186,8 @@ struct Tracking {
 pub struct Profiler {
     local: PgPool,
     remote: PgPool,
+    /// `wg:<run tag>:`
+    name_prefix: String,
     tracked: Mutex<HashMap<String, Tracking>>,
 }
 
@@ -180,7 +197,12 @@ type ActivityRow = (Option<String>, Option<String>, Option<String>);
 type KeyedActivity<K> = (K, Option<String>, Option<String>, Option<String>);
 
 impl Profiler {
-    pub async fn connect(local_dsn: &str, remote_dsn: &str) -> Result<Self> {
+    /// `run_tag` must be alphanumeric so it can't act as a LIKE wildcard.
+    pub async fn connect(local_dsn: &str, remote_dsn: &str, run_tag: &str) -> Result<Self> {
+        anyhow::ensure!(
+            !run_tag.is_empty() && run_tag.chars().all(|c| c.is_ascii_alphanumeric()),
+            "profiler run tag must be alphanumeric"
+        );
         let pool = |dsn: &str| {
             PgPoolOptions::new()
                 .max_connections(1)
@@ -190,8 +212,14 @@ impl Profiler {
         Ok(Self {
             local: pool(local_dsn).context("profiler destination connection")?,
             remote: pool(remote_dsn).context("profiler source connection")?,
+            name_prefix: format!("{APP_NAME_PREFIX}{run_tag}:"),
             tracked: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// `application_name` for the postgres_fdw connection of the session with this pid.
+    pub fn app_name(&self, pid: i32) -> String {
+        format!("{}{pid}", self.name_prefix)
     }
 
     pub fn register(&self, task_id: &str, pid: i32) {
@@ -264,15 +292,16 @@ impl Profiler {
     async fn remote_sessions(&self) -> Result<HashMap<i32, ActivityRow>> {
         let rows: Vec<KeyedActivity<String>> = sqlx::query_as(
             "SELECT application_name, state, wait_event_type, wait_event FROM pg_stat_activity \
-             WHERE application_name LIKE 'wg:%'",
+             WHERE application_name LIKE $1",
         )
+        .bind(format!("{}%", self.name_prefix))
         .fetch_all(&self.remote)
         .await
         .context("sample source pg_stat_activity")?;
         let mut sessions: HashMap<i32, ActivityRow> = HashMap::new();
         for (name, s, t, w) in rows {
             let Some(pid) = name
-                .strip_prefix(APP_NAME_PREFIX)
+                .strip_prefix(self.name_prefix.as_str())
                 .and_then(|p| p.parse::<i32>().ok())
             else {
                 continue;
@@ -293,13 +322,30 @@ impl Profiler {
 mod tests {
     use super::*;
 
-    fn profile(samples: u32, local: &[(&str, u32)], remote: &[(&str, u32)]) -> TaskProfile {
+    /// Counts are scaled by `scale`, so tests read as proportions of `samples`.
+    fn scaled(
+        scale: u32,
+        samples: u32,
+        local: &[(&str, u32)],
+        remote: &[(&str, u32)],
+    ) -> TaskProfile {
         TaskProfile {
-            samples,
-            local: local.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
-            remote: remote.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            samples: samples * scale,
+            local: local
+                .iter()
+                .map(|(k, v)| (k.to_string(), v * scale))
+                .collect(),
+            remote: remote
+                .iter()
+                .map(|(k, v)| (k.to_string(), v * scale))
+                .collect(),
             verdict: String::new(),
         }
+    }
+
+    /// Enough samples for a confident verdict.
+    fn profile(samples: u32, local: &[(&str, u32)], remote: &[(&str, u32)]) -> TaskProfile {
+        scaled(10, samples, local, remote)
     }
 
     #[test]
@@ -402,9 +448,23 @@ mod tests {
     }
 
     #[test]
+    fn few_samples_are_marked_low_confidence() {
+        let p = scaled(
+            1,
+            10,
+            &[("cpu", 8), ("wal_write", 2)],
+            &[("waiting_for_fetch", 10)],
+        );
+        assert_eq!(
+            diagnose(&p),
+            "destination CPU is the limit: converting and inserting rows (low confidence: 10 samples)"
+        );
+    }
+
+    #[test]
     fn short_tasks_are_not_diagnosed() {
         assert_eq!(
-            diagnose(&profile(2, &[("cpu", 2)], &[])),
+            diagnose(&scaled(1, 2, &[("cpu", 2)], &[])),
             "too short to diagnose (2 samples)"
         );
     }

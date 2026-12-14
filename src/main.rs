@@ -178,6 +178,16 @@ fn manifest_fingerprint(tasks: &[scheduler::Task]) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+/// Short alphanumeric tag for the profiler's application_name; resume ids are user input.
+fn run_tag(run_id: &str) -> String {
+    let tag: String = run_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if tag.is_empty() { "run".into() } else { tag }
+}
+
 async fn observe(config: Config, metrics_file: Option<&Path>, iterations: u32) -> Result<()> {
     let collector = collector(&config, metrics_file).await?;
     let started = Utc::now();
@@ -280,7 +290,12 @@ async fn run(config: Config, metrics_file: Option<&Path>, resume_id: Option<Stri
     .await?;
     let sampler = if config.profile.enabled {
         let profiler = Arc::new(
-            Profiler::connect(&config.destination.connection, &config.source.connection).await?,
+            Profiler::connect(
+                &config.destination.connection,
+                &config.source.connection,
+                &run_tag(&run_id),
+            )
+            .await?,
         );
         executor = executor.with_profiler(profiler.clone());
         let interval = Duration::from_millis(config.profile.sample_interval_ms);

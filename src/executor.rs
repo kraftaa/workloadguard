@@ -11,7 +11,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 
 use crate::{
     checkpoint,
-    profile::{APP_NAME_PREFIX, Profiler, TaskProfile},
+    profile::{Profiler, TaskProfile},
     scheduler::Task,
 };
 
@@ -99,7 +99,7 @@ impl Executor {
                 .fetch_one(&mut *tx)
                 .await?;
             sqlx::query("SELECT set_config('postgres_fdw.application_name', $1, false)")
-                .bind(format!("{APP_NAME_PREFIX}{pid}"))
+                .bind(profiler.app_name(pid))
                 .execute(&mut *tx)
                 .await?;
             profiler.register(&task.id, pid);

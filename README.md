@@ -69,7 +69,7 @@ profile:
 ```
 
 With profiling on, each task's destination session sets `postgres_fdw.application_name` to
-`wg:<local pid>`, and a sampler reads `pg_stat_activity` on both sides every interval. The HTML
+`wg:<run tag>:<local pid>`, and a sampler reads `pg_stat_activity` on both sides every interval. The HTML
 report then has one row per task with rows/s, how its time split on each side, and a one-line
 reading:
 
@@ -93,7 +93,8 @@ Requirements and caveats:
   other sessions' wait events; otherwise they show as `not_visible`.
 - `postgres_fdw.application_name` needs PostgreSQL 15+ on the destination. The name is read when
   the FDW connection opens, so it applies to connections opened by WorkloadGuard's own sessions.
-- Wait events are samples, not a trace. Tasks shorter than three samples are not diagnosed.
+- Wait events are samples, not a trace. Tasks under three samples are not diagnosed, and verdicts
+  from fewer than 30 samples are marked low confidence: size pieces to run at least a minute.
 - CPU contention (several pieces on too few vCPUs) shows as `cpu`, not as a wait. Compare a
   piece's rows/s alone vs. alongside others to see it.
 
