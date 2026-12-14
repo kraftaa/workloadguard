@@ -106,6 +106,38 @@ cargo run -- --config benchmarks/fdw-profile.yaml run
 open benchmarks/.runs/<run id>/report.html
 ```
 
+## Finding the right concurrency: `sweep`
+
+```bash
+workloadguard sweep --levels 1,2,4 --reset-sql sql/reset_target.sql [--repeat 3]
+```
+
+Runs the workload once per level, with concurrency pinned to that level, and prints:
+
+```text
+LEVEL RUNS    WALL s         ROWS    TOTAL r/s    CHUNK r/s  SPEEDUP   OVERLAP
+    1    1       9.2      2000000       217486       218962    1.00x       1.0
+    2    1       4.4      2000000       454545       241721    2.09x       1.9
+    4    1       4.1      2000000       493340       131527    2.27x       3.8
+
+recommended: concurrency 2: going to 4 adds +9% total throughput (under 10%)
+```
+
+- **`TOTAL r/s`** asks whether more concurrency helps. **`CHUNK r/s`** asks whether each chunk
+  slows down. Total rising while per-chunk speed holds means headroom. Per-chunk speed falling
+  while total stalls means a shared resource (CPU cores, disk, the link) is saturated.
+- **`OVERLAP`** is chunk-seconds per wall-second: how many chunks really ran at once. Uneven
+  chunks overlap less than the level.
+- The recommendation is the highest level reached by steps that each add at least 10% total
+  throughput.
+- **`--reset-sql`** runs on the destination before every level, usually a `TRUNCATE` of the
+  target, so every level does the same work. `--no-reset` is only for workloads that redo their
+  work anyway.
+- **`--repeat N`** alternates the level order on each round (1,2,4 then 4,2,1). That cancels
+  cache warm-up on the source, and the table reports medians.
+- Levels can't exceed `protection.max_extraction_connections`. Hard protection limits still
+  close admission during a level.
+
 ## Commands
 
 ```text
@@ -114,6 +146,7 @@ workloadguard inspect
 workloadguard observe --iterations 1
 workloadguard plan
 workloadguard run
+workloadguard sweep --levels 1,2,4 --reset-sql FILE
 workloadguard resume --run-id UUID
 workloadguard report --run-id UUID
 ```

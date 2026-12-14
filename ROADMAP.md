@@ -35,7 +35,7 @@ destination (4 vCPU = 2 physical cores) through `postgres_fdw`. It shaped this p
 - Year, month, and id-range partitions. *(done)*
 - Report source, network, and destination bottlenecks. *(done)*
 - Clearly label low-confidence diagnoses. *(done)*
-- **`sweep` command (v0.2.x):** run the same chunks at concurrency 1, 2, 4, ... and print one
+- **`sweep` command (v0.2.x):** *(done)* run the same chunks at concurrency 1, 2, 4, ... and print one
   comparison table. It shows rows/s per chunk and in total, plus the scaling efficiency at each
   step. This was the most useful manual step in the field run, and it is small to build.
 

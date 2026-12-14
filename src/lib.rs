@@ -6,3 +6,4 @@ pub mod metrics;
 pub mod profile;
 pub mod reporting;
 pub mod scheduler;
+pub mod sweep;

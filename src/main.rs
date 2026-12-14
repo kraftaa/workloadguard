@@ -21,7 +21,7 @@ use workloadguard::{
     metrics::{PostgresCollector, PressureCollector, PressureSnapshot, StaticCollector},
     profile::Profiler,
     reporting::{self, RunReport},
-    scheduler,
+    scheduler, sweep,
 };
 
 #[derive(Parser)]
@@ -56,6 +56,22 @@ enum Command {
     Resume {
         #[arg(long)]
         run_id: String,
+    },
+    /// Run the workload once per fixed concurrency level and compare throughput.
+    Sweep {
+        /// Comma-separated concurrency levels, e.g. 1,2,4.
+        #[arg(long, value_delimiter = ',', required = true)]
+        levels: Vec<usize>,
+        /// SQL run on the destination before every level, e.g. TRUNCATE of the target.
+        #[arg(long, conflicts_with = "no_reset")]
+        reset_sql: Option<PathBuf>,
+        /// Run levels without resetting the destination (only for workloads that redo
+        /// the same work every time).
+        #[arg(long)]
+        no_reset: bool,
+        /// Repeat the whole sweep, alternating level order to cancel cache warm-up.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
     },
     /// Print the JSON report for a run.
     Report {
@@ -97,6 +113,22 @@ async fn main() -> Result<()> {
         }
         Command::Plan => print_plan(&config),
         Command::Run => run(config, cli.metrics_file.as_deref(), None).await?,
+        Command::Sweep {
+            levels,
+            reset_sql,
+            no_reset,
+            repeat,
+        } => {
+            sweep(
+                config,
+                cli.metrics_file.as_deref(),
+                levels,
+                reset_sql,
+                no_reset,
+                repeat,
+            )
+            .await?
+        }
         Command::Resume { run_id } => {
             run(config, cli.metrics_file.as_deref(), Some(run_id)).await?
         }
@@ -236,6 +268,106 @@ async fn observe(config: Config, metrics_file: Option<&Path>, iterations: u32) -
 }
 
 async fn run(config: Config, metrics_file: Option<&Path>, resume_id: Option<String>) -> Result<()> {
+    let report = execute_run(config, metrics_file, resume_id).await?;
+    if report.status == "failed" {
+        bail!(
+            "one or more tasks failed; resume with --run-id {}",
+            report.run_id
+        );
+    }
+    Ok(())
+}
+
+async fn sweep(
+    config: Config,
+    metrics_file: Option<&Path>,
+    mut levels: Vec<usize>,
+    reset_sql: Option<PathBuf>,
+    no_reset: bool,
+    repeat: u32,
+) -> Result<()> {
+    if reset_sql.is_none() && !no_reset {
+        bail!(
+            "sweep re-runs the same workload; pass --reset-sql <file> to clear the destination \
+             before each level, or --no-reset if the workload redoes its work every time"
+        );
+    }
+    if repeat == 0 {
+        bail!("--repeat must be at least 1");
+    }
+    levels.sort_unstable();
+    levels.dedup();
+    let cap = config.protection.max_extraction_connections;
+    if levels.first() == Some(&0) || levels.last().is_some_and(|&l| l > cap) {
+        bail!("levels must be between 1 and protection.max_extraction_connections ({cap})");
+    }
+    let reset = reset_sql
+        .map(|path| {
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
+        })
+        .transpose()?;
+    let reset_pool = match &reset {
+        Some(_) => Some(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&config.destination.connection)
+                .await
+                .context("connect to destination for --reset-sql")?,
+        ),
+        None => None,
+    };
+    let sweep_id = format!("sweep-{}", Uuid::new_v4());
+    let mut runs = Vec::new();
+    'outer: for round in 0..repeat {
+        let order: Vec<usize> = if round % 2 == 0 {
+            levels.clone()
+        } else {
+            levels.iter().rev().copied().collect()
+        };
+        for level in order {
+            let mut level_config = config.clone();
+            level_config.execution.min_concurrency = level;
+            level_config.execution.initial_concurrency = level;
+            level_config.execution.max_concurrency = level;
+            level_config.validate()?;
+            if let (Some(sql), Some(pool)) = (&reset, &reset_pool) {
+                sqlx::raw_sql(sql)
+                    .execute(pool)
+                    .await
+                    .context("run --reset-sql")?;
+            }
+            info!(level, round = round + 1, "sweep level starting");
+            let report = execute_run(level_config, metrics_file, None).await?;
+            let completed = report.status == "completed";
+            runs.push(sweep::LevelRun::from_report(level, &report));
+            if !completed {
+                warn!(level, status = %report.status, "level did not complete; stopping sweep");
+                break 'outer;
+            }
+        }
+    }
+    let completed: Vec<_> = runs
+        .iter()
+        .filter(|r| r.status == "completed")
+        .cloned()
+        .collect();
+    let mut report = sweep::summarize(sweep_id, completed);
+    report.runs = runs;
+    print!("\n{}", sweep::render_text(&report));
+    for path in sweep::write(&report, &config.report_dir())? {
+        println!("wrote {}", path.display());
+    }
+    if report.runs.iter().any(|r| r.status != "completed") {
+        bail!("sweep stopped early: a level did not complete");
+    }
+    Ok(())
+}
+
+async fn execute_run(
+    config: Config,
+    metrics_file: Option<&Path>,
+    resume_id: Option<String>,
+) -> Result<RunReport> {
     let collector = collector(&config, metrics_file).await?;
     let existing = resume_id
         .as_deref()
@@ -441,8 +573,5 @@ async fn run(config: Config, metrics_file: Option<&Path>, resume_id: Option<Stri
     for path in paths {
         println!("wrote {}", path.display());
     }
-    if report.status == "failed" {
-        bail!("one or more tasks failed; resume with --run-id {run_id}");
-    }
-    Ok(())
+    Ok(report)
 }
