@@ -18,6 +18,10 @@ pub struct RunReport {
     pub deadline_at: DateTime<Utc>,
     pub status: String,
     pub total_tasks: usize,
+    #[serde(default)]
+    pub task_ids: Vec<String>,
+    #[serde(default)]
+    pub manifest_fingerprint: Option<String>,
     pub completed_tasks: usize,
     pub deadline_at_risk: bool,
     pub metrics: Vec<PressureSnapshot>,
@@ -32,8 +36,10 @@ impl RunReport {
         mode: &str,
         started_at: DateTime<Utc>,
         deadline_at: DateTime<Utc>,
-        total_tasks: usize,
+        task_ids: Vec<String>,
+        manifest_fingerprint: String,
     ) -> Self {
+        let total_tasks = task_ids.len();
         Self {
             run_id,
             mode: mode.into(),
@@ -42,6 +48,8 @@ impl RunReport {
             deadline_at,
             status: "running".into(),
             total_tasks,
+            task_ids,
+            manifest_fingerprint: Some(manifest_fingerprint),
             completed_tasks: 0,
             deadline_at_risk: false,
             metrics: vec![],

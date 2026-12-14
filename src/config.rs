@@ -63,6 +63,8 @@ pub struct ProtectionConfig {
     pub fail_closed: bool,
     #[serde(default = "default_active_sessions")]
     pub active_sessions_target: i64,
+    #[serde(default = "default_required_metrics")]
+    pub required_metrics: Vec<RequiredMetric>,
 }
 
 fn yes() -> bool {
@@ -70,6 +72,19 @@ fn yes() -> bool {
 }
 fn default_active_sessions() -> i64 {
     20
+}
+fn default_required_metrics() -> Vec<RequiredMetric> {
+    vec![
+        RequiredMetric::CpuPercent,
+        RequiredMetric::ReplicationLagSeconds,
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequiredMetric {
+    CpuPercent,
+    ReplicationLagSeconds,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +210,22 @@ impl Config {
         if e.max_concurrency > p.max_extraction_connections {
             bail!("execution.max_concurrency exceeds protection.max_extraction_connections");
         }
+        if !matches!(self.source.provider.as_str(), "postgres" | "aws_aurora") {
+            bail!("unsupported source provider: {}", self.source.provider);
+        }
+        if p.max_replication_lag_seconds < 0.0
+            || p.max_extraction_connections == 0
+            || p.max_metrics_age_seconds <= 0
+            || p.active_sessions_target <= 0
+        {
+            bail!("protection limits and metric age must be positive");
+        }
+        if e.deadline_minutes == 0
+            || e.metrics_interval_seconds == 0
+            || e.statement_timeout_seconds == 0
+        {
+            bail!("deadline, metrics interval, and statement timeout must be positive");
+        }
         if self.workloads.is_empty() {
             bail!("at least one workload is required");
         }
@@ -209,6 +240,12 @@ impl Config {
             }
             if w.estimated_seconds.is_none() && w.estimated_seconds_per_partition.is_none() {
                 bail!("{} requires an execution estimate", w.name);
+            }
+            if w.estimated_seconds == Some(0) || w.estimated_seconds_per_partition == Some(0) {
+                bail!("{} execution estimates must be positive", w.name);
+            }
+            if w.deadline_minutes == Some(0) {
+                bail!("{} deadline must be positive", w.name);
             }
             if let Some(PartitionConfig::Year { start, end }) = w.partitions {
                 if start >= end {

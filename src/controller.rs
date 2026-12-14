@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{ExecutionConfig, ProtectionConfig},
+    config::{ExecutionConfig, ProtectionConfig, RequiredMetric},
     metrics::PressureSnapshot,
 };
 
@@ -10,6 +10,7 @@ use crate::{
 #[serde(rename_all = "snake_case")]
 pub enum DecisionReason {
     MetricsStale,
+    MetricsMissing,
     HardLimit,
     UnderPressure,
     SpareCapacity,
@@ -51,6 +52,14 @@ impl Controller {
         let age = m.age_seconds(now);
         let future = m.observed_at > now + chrono::Duration::seconds(5);
         let stale = age > self.protection.max_metrics_age_seconds || future;
+        let missing_required =
+            self.protection
+                .required_metrics
+                .iter()
+                .any(|required| match required {
+                    RequiredMetric::CpuPercent => m.cpu_percent.is_none(),
+                    RequiredMetric::ReplicationLagSeconds => m.replication_lag_seconds.is_none(),
+                });
         let cpu_hard = m
             .cpu_percent
             .is_some_and(|v| v >= self.protection.cpu_hard_limit_percent);
@@ -73,7 +82,13 @@ impl Controller {
             .last_change
             .is_some_and(|t| (now - t).num_seconds() < self.execution.cooldown_seconds as i64);
 
-        let (reason, detail) = if stale && self.protection.fail_closed {
+        let (reason, detail) = if missing_required && self.protection.fail_closed {
+            self.allowed = 0;
+            (
+                DecisionReason::MetricsMissing,
+                "required CPU or replication-lag metric is unavailable".into(),
+            )
+        } else if stale && self.protection.fail_closed {
             self.allowed = 0;
             let detail = if future {
                 "metrics timestamp is in the future".into()
@@ -135,6 +150,10 @@ mod tests {
                 max_metrics_age_seconds: 120,
                 fail_closed: true,
                 active_sessions_target: 20,
+                required_metrics: vec![
+                    RequiredMetric::CpuPercent,
+                    RequiredMetric::ReplicationLagSeconds,
+                ],
             },
             ExecutionConfig {
                 deadline_minutes: 300,
@@ -186,5 +205,15 @@ mod tests {
         let d = c.evaluate(&m, now);
         assert_eq!(d.allowed_concurrency, 0);
         assert_eq!(d.reason, DecisionReason::MetricsStale);
+    }
+    #[test]
+    fn missing_required_metrics_close_admission() {
+        let (p, e) = configs();
+        let mut c = Controller::new(p, e);
+        let mut m = metric(10.);
+        m.cpu_percent = None;
+        let d = c.evaluate(&m, m.observed_at);
+        assert_eq!(d.allowed_concurrency, 0);
+        assert_eq!(d.reason, DecisionReason::MetricsMissing);
     }
 }

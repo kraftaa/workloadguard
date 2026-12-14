@@ -17,6 +17,7 @@ protection:
   max_metrics_age_seconds: 120
   fail_closed: true
   active_sessions_target: 20
+  required_metrics: [cpu_percent, replication_lag_seconds]
 execution:
   deadline_minutes: 300
   min_concurrency: 1

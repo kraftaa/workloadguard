@@ -38,3 +38,16 @@ pub async fn record(
         .bind(run_id).bind(task_id).bind(workload).bind(rows).bind(duration_ms).execute(&mut **tx).await?;
     Ok(())
 }
+
+pub async fn exists(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: &str,
+    task_id: &str,
+) -> Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workloadguard.checkpoints WHERE run_id = $1 AND task_id = $2)")
+        .bind(run_id)
+        .bind(task_id)
+        .fetch_one(&mut **tx)
+        .await
+        .context("check task checkpoint")
+}

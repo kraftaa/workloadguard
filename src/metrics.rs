@@ -97,10 +97,25 @@ impl PressureCollector for PostgresCollector {
 }
 
 #[derive(Clone)]
-pub struct StaticCollector(pub PressureSnapshot);
+pub struct StaticCollector {
+    snapshot: PressureSnapshot,
+    refresh_timestamp: bool,
+}
+impl StaticCollector {
+    pub fn new(snapshot: PressureSnapshot, refresh_timestamp: bool) -> Self {
+        Self {
+            snapshot,
+            refresh_timestamp,
+        }
+    }
+}
 #[async_trait]
 impl PressureCollector for StaticCollector {
     async fn collect(&self) -> Result<PressureSnapshot> {
-        Ok(self.0.clone())
+        let mut snapshot = self.snapshot.clone();
+        if self.refresh_timestamp {
+            snapshot.observed_at = Utc::now();
+        }
+        Ok(snapshot)
     }
 }

@@ -14,6 +14,8 @@ pub struct TaskResult {
     pub task_id: String,
     pub rows_affected: u64,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub skipped_checkpointed: bool,
 }
 
 #[derive(Clone)]
@@ -59,6 +61,15 @@ impl Executor {
         if !locked {
             bail!("another run holds the partition lock for {}", task.id);
         }
+        if checkpoint::exists(&mut tx, run_id, &task.id).await? {
+            tx.rollback().await?;
+            return Ok(TaskResult {
+                task_id: task.id.clone(),
+                rows_affected: 0,
+                duration_ms: 0,
+                skipped_checkpointed: true,
+            });
+        }
         sqlx::query("SELECT set_config('statement_timeout', $1, true)")
             .bind(format!("{}ms", self.statement_timeout.as_millis()))
             .execute(&mut *tx)
@@ -83,8 +94,19 @@ impl Executor {
             task_id: task.id.clone(),
             rows_affected: result.rows_affected(),
             duration_ms,
+            skipped_checkpointed: false,
         })
     }
+}
+
+pub fn validate_task_sql(task: &Task) -> Result<()> {
+    let template =
+        fs::read_to_string(&task.sql_file).with_context(|| format!("read {}", task.sql_file))?;
+    let rendered = render(&template, task)?;
+    if rendered.trim().is_empty() {
+        bail!("{} SQL is empty", task.id);
+    }
+    Ok(())
 }
 
 fn render(template: &str, task: &Task) -> Result<String> {

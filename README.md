@@ -14,6 +14,8 @@ This repository is an MVP. It implements:
 
 It does not cancel running SQL, rewrite arbitrary SQL, provide cross-query source snapshots, or call CloudWatch directly. For Aurora, expose approved CloudWatch values through your metric bridge/custom scalar functions or supply a timestamped pressure snapshot. Do not treat the sample thresholds as production recommendations.
 
+With `fail_closed: true`, metrics named in `protection.required_metrics` must be present. The default requires CPU and replication lag; a primary PostgreSQL source can explicitly require only `cpu_percent`. Missing, stale, or future-dated required telemetry closes admission instead of silently weakening the configured protection policy.
+
 ## Quick start
 
 ```bash
