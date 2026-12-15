@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use chrono::{Months, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub struct Config {
     pub workloads: Vec<WorkloadConfig>,
     #[serde(default)]
     pub report: ReportConfig,
+    #[serde(default)]
+    pub profile: ProfileConfig,
     #[serde(skip)]
     pub base_dir: PathBuf,
 }
@@ -145,9 +148,80 @@ pub struct WorkloadConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PartitionConfig {
-    Year { start: i32, end: i32 },
+    Year {
+        start: i32,
+        end: i32,
+    },
+    /// Calendar months as `YYYY-MM`; `end` is exclusive.
+    Month {
+        start: String,
+        end: String,
+    },
+    /// Integer key ranges `[start, end)` in chunks of `step`; the last chunk ends at `end`.
+    IdRange {
+        start: i64,
+        end: i64,
+        step: i64,
+    },
+}
+
+/// Upper bound on tasks a single partitioned workload may expand into.
+pub const MAX_PARTITIONS: usize = 10_000;
+
+/// First day of each month in `[start, end)`, both given as `YYYY-MM`.
+pub fn month_starts(start: &str, end: &str) -> Result<Vec<NaiveDate>> {
+    let parse = |s: &str| {
+        NaiveDate::parse_from_str(&format!("{s}-01"), "%Y-%m-%d")
+            .with_context(|| format!("month {s:?} must be YYYY-MM"))
+    };
+    let (mut month, end) = (parse(start)?, parse(end)?);
+    let mut months = Vec::new();
+    while month < end {
+        months.push(month);
+        if months.len() > MAX_PARTITIONS {
+            bail!("month range expands to more than {MAX_PARTITIONS} partitions");
+        }
+        month = month
+            .checked_add_months(Months::new(1))
+            .context("month out of range")?;
+    }
+    Ok(months)
+}
+
+/// `[start, end)` id chunks of width `step`.
+pub fn id_chunks(start: i64, end: i64, step: i64) -> Vec<(i64, i64)> {
+    let mut chunks = Vec::new();
+    let mut lo = start;
+    while lo < end {
+        let hi = lo.saturating_add(step).min(end);
+        chunks.push((lo, hi));
+        lo = hi;
+    }
+    chunks
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    /// Sample local and remote wait events for each running task.
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_sample_ms")]
+    pub sample_interval_ms: u64,
+}
+
+fn default_sample_ms() -> u64 {
+    1000
+}
+impl Default for ProfileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sample_interval_ms: default_sample_ms(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,12 +321,39 @@ impl Config {
             if w.deadline_minutes == Some(0) {
                 bail!("{} deadline must be positive", w.name);
             }
-            if let Some(PartitionConfig::Year { start, end }) = w.partitions {
-                if start >= end {
-                    bail!(
+            if let Some(partitions) = &w.partitions {
+                match partitions {
+                    PartitionConfig::Year { start, end } if start >= end => bail!(
                         "{} year partition range must be start < end (end is exclusive)",
                         w.name
-                    );
+                    ),
+                    PartitionConfig::Month { start, end } => {
+                        let months = month_starts(start, end)
+                            .with_context(|| format!("{} month partitions", w.name))?;
+                        if months.is_empty() {
+                            bail!(
+                                "{} month partition range must be start < end (end is exclusive)",
+                                w.name
+                            );
+                        }
+                    }
+                    PartitionConfig::IdRange { start, end, step } => {
+                        if start >= end || *step <= 0 {
+                            bail!(
+                                "{} id_range must have start < end (end is exclusive) and step > 0",
+                                w.name
+                            );
+                        }
+                        let count =
+                            (*end as i128 - *start as i128 + *step as i128 - 1) / *step as i128;
+                        if count > MAX_PARTITIONS as i128 {
+                            bail!(
+                                "{} id_range expands to {count} partitions; the limit is {MAX_PARTITIONS}",
+                                w.name
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 if !w.immutable {
                     bail!(
@@ -270,6 +371,9 @@ impl Config {
             }
         }
         detect_cycle(&self.workloads)?;
+        if self.profile.sample_interval_ms < 100 {
+            bail!("profile.sample_interval_ms must be at least 100");
+        }
         for f in &self.report.formats {
             if f != "json" && f != "html" {
                 bail!("unsupported report format: {f}");
@@ -349,6 +453,19 @@ mod tests {
     fn interpolates() {
         let expected = env::var("PATH").unwrap();
         assert_eq!(interpolate_env("${PATH}").unwrap(), expected);
+    }
+    #[test]
+    fn expands_months_across_year_end() {
+        let months = month_starts("2024-11", "2025-02").unwrap();
+        let rendered: Vec<_> = months.iter().map(|m| m.to_string()).collect();
+        assert_eq!(rendered, ["2024-11-01", "2024-12-01", "2025-01-01"]);
+        assert!(month_starts("2024-13", "2025-01").is_err());
+        assert!(month_starts("2025-01", "2025-01").unwrap().is_empty());
+    }
+    #[test]
+    fn id_chunks_cover_range_exactly() {
+        assert_eq!(id_chunks(0, 25, 10), [(0, 10), (10, 20), (20, 25)]);
+        assert_eq!(id_chunks(5, 6, 100), [(5, 6)]);
     }
     #[test]
     fn rejects_missing() {

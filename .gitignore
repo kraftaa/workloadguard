@@ -3,3 +3,6 @@
 **/.runs/
 .env
 
+
+# Per-user, environment-specific run notes and configs. Never commit.
+local/

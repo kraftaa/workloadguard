@@ -41,6 +41,10 @@ workloads:
       type: year
       start: 2020
       end: 2025
+# Sample where each task spends its time (see README: Finding the postgres_fdw bottleneck).
+profile:
+  enabled: false
+  sample_interval_ms: 1000
 report:
   formats: [json, html]
   directory: .workloadguard/runs

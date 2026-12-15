@@ -1,0 +1,45 @@
+# Copies fixture_source.events through a postgres_fdw loopback in id-range pieces and
+# samples where each piece spends its time. See "Finding the postgres_fdw bottleneck"
+# in the README.
+version: 1
+source:
+  connection: postgres://postgres:postgres@127.0.0.1:55432/workloadguard
+  provider: postgres
+  metrics:
+    cpu_percent_query: "SELECT 25.0::float8"
+    replication_lag_seconds_query: "SELECT 0.0::float8"
+destination:
+  connection: postgres://postgres:postgres@127.0.0.1:55432/workloadguard
+protection:
+  cpu_target_percent: 60
+  cpu_hard_limit_percent: 80
+  max_replication_lag_seconds: 10
+  max_extraction_connections: 4
+  max_metrics_age_seconds: 30
+  fail_closed: true
+  active_sessions_target: 20
+  required_metrics: [cpu_percent, replication_lag_seconds]
+execution:
+  deadline_minutes: 10
+  min_concurrency: 1
+  max_concurrency: 4
+  initial_concurrency: 2
+  cooldown_seconds: 0
+  metrics_interval_seconds: 1
+  statement_timeout_seconds: 120
+workloads:
+  - name: events
+    sql_file: sql/events_by_id.sql
+    estimated_seconds_per_partition: 5
+    immutable: true
+    partitions:
+      type: id_range
+      start: 1
+      end: 2000001
+      step: 500000
+profile:
+  enabled: true
+  sample_interval_ms: 250
+report:
+  formats: [json, html]
+  directory: .runs
