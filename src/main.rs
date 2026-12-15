@@ -18,6 +18,7 @@ use workloadguard::{
     config::Config,
     controller::Controller,
     executor::{Executor, TaskResult, validate_task_sql},
+    incremental,
     metrics::{PostgresCollector, PressureCollector, PressureSnapshot, StaticCollector},
     profile::Profiler,
     reporting::{self, RunReport},
@@ -286,6 +287,9 @@ async fn sweep(
     no_reset: bool,
     repeat: u32,
 ) -> Result<()> {
+    if config.workloads.iter().any(|w| w.incremental.is_some()) {
+        bail!("sweep does not support stateful incremental workloads");
+    }
     if reset_sql.is_none() && !no_reset {
         bail!(
             "sweep re-runs the same workload; pass --reset-sql <file> to clear the destination \
@@ -369,13 +373,23 @@ async fn execute_run(
     resume_id: Option<String>,
 ) -> Result<RunReport> {
     let collector = collector(&config, metrics_file).await?;
+    let is_resume = resume_id.is_some();
+    let run_id = resume_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let existing = resume_id
         .as_deref()
         .map(|id| reporting::load(&config.report_dir(), id))
         .transpose()?;
     let started = existing.as_ref().map_or_else(Utc::now, |r| r.started_at);
-    let tasks = scheduler::expand(&config, started);
-    let run_id = resume_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut executor = Executor::connect(
+        &config.destination.connection,
+        config.execution.max_concurrency,
+        config.execution.statement_timeout_seconds,
+    )
+    .await?;
+    let mut tasks = scheduler::expand(&config, started);
+    incremental::resolve_tasks(&config, executor.pool(), &run_id, is_resume, &mut tasks).await?;
     let deadline = existing.as_ref().map_or_else(
         || started + ChronoDuration::minutes(config.execution.deadline_minutes as i64),
         |r| r.deadline_at,
@@ -414,12 +428,7 @@ async fn execute_run(
     }
     report.task_ids = current_task_ids;
     report.manifest_fingerprint = Some(current_fingerprint);
-    let mut executor = Executor::connect(
-        &config.destination.connection,
-        config.execution.max_concurrency,
-        config.execution.statement_timeout_seconds,
-    )
-    .await?;
+    reporting::write(&report, &config.report_dir(), &config.report.formats)?;
     let sampler = if config.profile.enabled {
         let profiler = Arc::new(
             Profiler::connect(

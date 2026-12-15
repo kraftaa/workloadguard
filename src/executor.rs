@@ -67,7 +67,7 @@ impl Executor {
     pub async fn execute(&self, run_id: &str, task: &Task) -> Result<TaskResult> {
         let template = fs::read_to_string(&task.sql_file)
             .with_context(|| format!("read {}", task.sql_file))?;
-        let sql = render(&template, task)?;
+        let sql = render(&template, task, false)?;
         let mut tx = self.pool.begin().await?;
         let lock_key = advisory_key(&task.id);
         let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
@@ -119,6 +119,9 @@ impl Executor {
             duration_ms as i64,
         )
         .await?;
+        if let (Some(start), Some(end)) = (task.xmin_start, task.xmin_end) {
+            checkpoint::complete_xmin_batch(&mut tx, run_id, &task.workload, start, end).await?;
+        }
         tx.commit().await?;
         Ok(TaskResult {
             task_id: task.id.clone(),
@@ -134,14 +137,14 @@ impl Executor {
 pub fn validate_task_sql(task: &Task) -> Result<()> {
     let template =
         fs::read_to_string(&task.sql_file).with_context(|| format!("read {}", task.sql_file))?;
-    let rendered = render(&template, task)?;
+    let rendered = render(&template, task, true)?;
     if rendered.trim().is_empty() {
         bail!("{} SQL is empty", task.id);
     }
     Ok(())
 }
 
-fn render(template: &str, task: &Task) -> Result<String> {
+fn render(template: &str, task: &Task, allow_unresolved_xmin: bool) -> Result<String> {
     let mut sql = template.to_string();
     let has_tokens = sql.contains("{{partition_start}}") || sql.contains("{{partition_end}}");
     match (&task.partition_start, &task.partition_end) {
@@ -165,6 +168,30 @@ fn render(template: &str, task: &Task) -> Result<String> {
         ),
         (None, None) => {}
         _ => bail!("{} has an incomplete partition", task.id),
+    }
+    let has_xmin_tokens = sql.contains("{{xmin_start}}") || sql.contains("{{xmin_end}}");
+    match (task.xmin_start, task.xmin_end) {
+        (Some(start), Some(end)) => {
+            if start < 0 || end < start {
+                bail!("{} has invalid xmin bounds {start}..{end}", task.id);
+            }
+            sql = sql
+                .replace("{{xmin_start}}", &start.to_string())
+                .replace("{{xmin_end}}", &end.to_string());
+        }
+        (None, None) if has_xmin_tokens && task.incremental_xmin && allow_unresolved_xmin => {
+            sql = sql
+                .replace("{{xmin_start}}", "0")
+                .replace("{{xmin_end}}", "1");
+        }
+        (None, None) if has_xmin_tokens => {
+            bail!(
+                "{} uses xmin placeholders without a resolved xmin batch",
+                task.id
+            )
+        }
+        (None, None) => {}
+        _ => bail!("{} has incomplete xmin bounds", task.id),
     }
     if sql.contains("{{") {
         bail!("{} contains an unsupported template token", task.id);
@@ -200,12 +227,20 @@ mod tests {
             priority: 1,
             depends_on: vec![],
             numeric_partition: false,
+            xmin_start: None,
+            xmin_end: None,
+            incremental_xmin: false,
         }
     }
     #[test]
     fn safely_renders_partition() {
         assert_eq!(
-            render("SELECT {{partition_start}}, {{partition_end}}", &task()).unwrap(),
+            render(
+                "SELECT {{partition_start}}, {{partition_end}}",
+                &task(),
+                false
+            )
+            .unwrap(),
             "SELECT '2024-01-01', '2025-01-01'"
         );
     }
@@ -218,23 +253,54 @@ mod tests {
         assert_eq!(
             render(
                 "WHERE id >= {{partition_start}} AND id < {{partition_end}}",
-                &t
+                &t,
+                false,
             )
             .unwrap(),
             "WHERE id >= 0 AND id < 1000"
         );
         t.partition_end = Some("1; DROP TABLE x".into());
-        assert!(render("{{partition_end}}", &t).is_err());
+        assert!(render("{{partition_end}}", &t, false).is_err());
     }
     #[test]
     fn rejects_unknown_token() {
-        assert!(render("SELECT {{oops}}", &task()).is_err());
+        assert!(render("SELECT {{oops}}", &task(), false).is_err());
     }
     #[test]
     fn accepts_non_partitioned_sql() {
         let mut t = task();
         t.partition_start = None;
         t.partition_end = None;
-        assert_eq!(render("SELECT 1", &t).unwrap(), "SELECT 1");
+        assert_eq!(render("SELECT 1", &t, false).unwrap(), "SELECT 1");
+    }
+    #[test]
+    fn renders_resolved_xmin_bounds() {
+        let mut t = task();
+        t.partition_start = None;
+        t.partition_end = None;
+        t.incremental_xmin = true;
+        t.xmin_start = Some(42);
+        t.xmin_end = Some(84);
+        assert_eq!(
+            render(
+                "WHERE source_xmin >= {{xmin_start}} AND source_xmin < {{xmin_end}}",
+                &t,
+                false,
+            )
+            .unwrap(),
+            "WHERE source_xmin >= 42 AND source_xmin < 84"
+        );
+    }
+    #[test]
+    fn unresolved_xmin_is_validation_only() {
+        let mut t = task();
+        t.partition_start = None;
+        t.partition_end = None;
+        t.incremental_xmin = true;
+        assert!(render("SELECT {{xmin_start}}, {{xmin_end}}", &t, false).is_err());
+        assert_eq!(
+            render("SELECT {{xmin_start}}, {{xmin_end}}", &t, true).unwrap(),
+            "SELECT 0, 1"
+        );
     }
 }

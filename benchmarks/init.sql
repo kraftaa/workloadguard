@@ -57,3 +57,12 @@ CREATE FOREIGN TABLE foreign_source.events (
 ) SERVER loopback OPTIONS (schema_name 'fixture_source', table_name 'events');
 
 CREATE TABLE staging.events (LIKE fixture_source.events);
+
+-- Small mutable fixture for benchmarks/xmin-config.yaml.
+CREATE TABLE fixture_source.xmin_events (
+    id bigint PRIMARY KEY,
+    payload text NOT NULL
+);
+INSERT INTO fixture_source.xmin_events
+SELECT id, 'event-' || id FROM generate_series(1, 100) AS id;
+CREATE TABLE staging.xmin_events (LIKE fixture_source.xmin_events INCLUDING ALL);

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -18,6 +18,43 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.checkpoints (run_id text NOT NULL, task_id text NOT NULL, workload text NOT NULL, completed_at timestamptz NOT NULL DEFAULT now(), rows_affected bigint NOT NULL, duration_ms bigint NOT NULL, PRIMARY KEY(run_id, task_id))").execute(pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.incremental_watermarks (workload text PRIMARY KEY, source_identity text NOT NULL, next_xid bigint NOT NULL CHECK (next_xid >= 0), updated_at timestamptz NOT NULL DEFAULT now())").execute(pool).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.incremental_batches (run_id text NOT NULL, workload text NOT NULL, source_identity text NOT NULL, lower_xid bigint NOT NULL CHECK (lower_xid >= 0), upper_xid bigint NOT NULL CHECK (upper_xid >= lower_xid), status text NOT NULL CHECK (status IN ('prepared', 'completed')), created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz, PRIMARY KEY(run_id, workload))").execute(pool).await?;
+    Ok(())
+}
+
+/// Advance the durable watermark in the same destination transaction as the
+/// workload SQL and ordinary task checkpoint. The compare-and-set prevents a
+/// stale or concurrent batch from overtaking another run.
+pub async fn complete_xmin_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: &str,
+    workload: &str,
+    lower_xid: i64,
+    upper_xid: i64,
+) -> Result<()> {
+    let advanced = sqlx::query(
+        "UPDATE workloadguard.incremental_watermarks AS w SET next_xid = $4, updated_at = now() FROM workloadguard.incremental_batches AS b WHERE b.run_id = $1 AND b.workload = $2 AND b.status = 'prepared' AND b.lower_xid = $3 AND b.upper_xid = $4 AND w.workload = b.workload AND w.source_identity = b.source_identity AND w.next_xid = b.lower_xid",
+    )
+    .bind(run_id)
+    .bind(workload)
+    .bind(lower_xid)
+    .bind(upper_xid)
+    .execute(&mut **tx)
+    .await?;
+    if advanced.rows_affected() != 1 {
+        bail!(
+            "xmin watermark for {workload} did not advance; the batch is missing, completed, or stale"
+        );
+    }
+    let completed = sqlx::query("UPDATE workloadguard.incremental_batches SET status = 'completed', completed_at = now() WHERE run_id = $1 AND workload = $2 AND status = 'prepared'")
+        .bind(run_id)
+        .bind(workload)
+        .execute(&mut **tx)
+        .await?;
+    if completed.rows_affected() != 1 {
+        bail!("xmin batch for {workload} was not marked complete");
+    }
     Ok(())
 }
 

@@ -103,6 +103,9 @@ Rules for the result:
   bulk on a schedule, and each chunk commits on its own snapshot, so chunks can disagree. A
   pilot needs at least a "run only while the source is quiet" window and a post-run consistency
   check (counts and sums per chunk against the source).
+- **Incremental insert/update extraction:** *first slice done* with a safe `xmin` horizon,
+  atomic destination watermark, exact-bound resume, and source-identity guard. Delete capture,
+  reconciliation automation, and Aurora validation remain open.
 
 ## Not yet
 

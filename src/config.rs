@@ -145,6 +145,29 @@ pub struct WorkloadConfig {
     pub partitions: Option<PartitionConfig>,
     #[serde(default)]
     pub immutable: bool,
+    /// Optional change watermark. Xmin mode is deliberately limited to
+    /// insert/update upserts; PostgreSQL xmin cannot represent deletes.
+    pub incremental: Option<IncrementalConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IncrementalConfig {
+    Xmin {
+        /// First full load normally starts at zero. A non-zero value must come
+        /// from a previously verified safe transaction horizon.
+        initial_xid: i64,
+        #[serde(default)]
+        acknowledge_deletes_not_captured: bool,
+    },
+}
+
+impl IncrementalConfig {
+    pub fn initial_xid(&self) -> i64 {
+        match self {
+            Self::Xmin { initial_xid, .. } => *initial_xid,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,6 +381,35 @@ impl Config {
                 if !w.immutable {
                     bail!(
                         "partitioned workload {} must explicitly set immutable: true in the MVP",
+                        w.name
+                    );
+                }
+            }
+            if let Some(IncrementalConfig::Xmin {
+                initial_xid,
+                acknowledge_deletes_not_captured,
+            }) = &w.incremental
+            {
+                if *initial_xid < 0 {
+                    bail!("{} incremental.initial_xid must be non-negative", w.name);
+                }
+                if !acknowledge_deletes_not_captured {
+                    bail!(
+                        "{} xmin mode requires acknowledge_deletes_not_captured: true",
+                        w.name
+                    );
+                }
+                if w.partitions.is_some() {
+                    bail!(
+                        "{} cannot combine xmin incremental mode with static partitions",
+                        w.name
+                    );
+                }
+                let template = fs::read_to_string(&sql)
+                    .with_context(|| format!("read SQL file for {}", w.name))?;
+                if !template.contains("{{xmin_start}}") || !template.contains("{{xmin_end}}") {
+                    bail!(
+                        "{} xmin SQL must contain both {{{{xmin_start}}}} and {{{{xmin_end}}}}",
                         w.name
                     );
                 }

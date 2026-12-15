@@ -19,6 +19,13 @@ pub struct Task {
     /// Partition bounds are integers and render unquoted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub numeric_partition: bool,
+    /// Resolved at run start from a safe source snapshot and durable destination state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmin_start: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xmin_end: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incremental_xmin: bool,
 }
 
 impl Task {
@@ -51,6 +58,9 @@ pub fn expand(config: &Config, started_at: DateTime<Utc>) -> Vec<Task> {
             priority: w.priority.weight(),
             depends_on: w.depends_on.clone(),
             numeric_partition: numeric,
+            xmin_start: None,
+            xmin_end: None,
+            incremental_xmin: w.incremental.is_some(),
         };
         match &w.partitions {
             Some(PartitionConfig::Year { start, end }) => {

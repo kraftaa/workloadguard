@@ -11,6 +11,7 @@ This repository is an MVP. It implements:
 - transactional SQL execution, per-task advisory locks, and completion checkpoints in the destination;
 - interruption and resume by run ID;
 - year, month, and id-range partitions, each committed in its own transaction;
+- optional `xmin`-assisted incremental upserts with a safe transaction horizon;
 - optional per-task profiling of postgres_fdw copies (where each copy spends its time);
 - observe-only operation and JSON/HTML reports.
 
@@ -59,6 +60,57 @@ Year and month partitions render `{{partition_start}}`/`{{partition_end}}` as qu
 works directly. Each piece commits on its own, which keeps a postgres_fdw remote transaction
 short (under the source's `idle_in_transaction_session_timeout`) and bounds local temp usage.
 `id_range` bounds are fixed in the config; set `end` above the source's current `max(id)`.
+
+## Incremental upserts with `xmin`
+
+For insert/update-heavy tables where logical decoding is unavailable, one workload can use a
+durable PostgreSQL transaction horizon:
+
+```yaml
+workloads:
+  - name: events_incremental
+    sql_file: sql/events_incremental.sql
+    estimated_seconds: 60
+    incremental:
+      mode: xmin
+      initial_xid: 0
+      acknowledge_deletes_not_captured: true
+```
+
+The SQL must be an idempotent upsert and contain both numeric bounds:
+
+```sql
+INSERT INTO staging.events (id, payload)
+SELECT id, payload
+FROM foreign_source.events_with_xmin
+WHERE source_xmin >= {{xmin_start}}
+  AND source_xmin < {{xmin_end}}
+ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload;
+```
+
+Expose a 64-bit `source_xmin` on the source before importing it through `postgres_fdw`; do not
+declare a user column literally named `xmin`:
+
+```sql
+CREATE VIEW replication.events_with_xmin AS
+SELECT id, payload,
+       pg_snapshot_xmax(pg_current_snapshot())::text::bigint
+         - age(xmin)::bigint AS source_xmin
+FROM app.events;
+```
+
+At run start, WorkloadGuard records a source system/database identity and an upper bound below
+the oldest transaction active in a fresh source snapshot. The destination upsert, task
+checkpoint, watermark compare-and-set, and batch completion then commit together. An unfinished
+batch blocks newer runs and must be resumed with its run ID. This prevents an older transaction
+from committing behind an already-advanced cursor.
+
+This mode intentionally does **not** capture deletes, primary-key changes, or truncate. The
+acknowledgement is mandatory, static partitions cannot be combined with it, and `sweep` rejects
+stateful incremental workloads. Use logical decoding/replication when every change must be
+captured; use this mode for controlled analytical mirrors plus periodic delete reconciliation.
+The source role also needs permission to call `pg_control_system()` so a restored or replaced
+cluster cannot silently reuse an old watermark.
 
 ## Finding the postgres_fdw bottleneck
 
@@ -155,7 +207,7 @@ workloadguard report --run-id UUID
 
 ## Production rollout
 
-Start with validation and observe-only reports. Then use a non-production PostgreSQL environment, verify FDW remote predicate pushdown with `EXPLAIN VERBOSE`, and test interruption, duplicates, late-arriving data, timeouts, stale telemetry, and deadline infeasibility. Only immutable partitions are supported by the MVP's declared consistency model.
+Start with validation and observe-only reports. Then use a non-production PostgreSQL environment, verify FDW remote predicate pushdown with `EXPLAIN VERBOSE`, and test interruption, duplicates, late-arriving data, timeouts, stale telemetry, and deadline infeasibility. Static partitions must be immutable; `xmin` workloads have the narrower insert/update consistency model documented above.
 
 The destination credential needs permission to execute the approved extraction SQL and create/use the `workloadguard` schema. The source monitoring credential needs access to `pg_stat_activity`; grant only the visibility your operating policy permits. Reports omit DSNs and SQL text.
 
