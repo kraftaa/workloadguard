@@ -15,3 +15,7 @@ Expected counts are 100 customers and 10,000 orders. Re-running with `resume --r
 
 Stop the fixture with `docker compose -f benchmarks/docker-compose.yml down`. Add pgbench traffic profiles and separate source/destination instances before using this as evidence for performance claims.
 
+The separate-source/destination proof harness now lives in [`proof/README.md`](proof/README.md).
+It adds concurrent pgbench traffic, p95/p99 latency, deterministic checksums, repeated strategy
+comparison, and an explicit pass/fail bar.
+

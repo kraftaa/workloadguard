@@ -1,0 +1,39 @@
+services:
+  source:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: workloadguard
+    ports:
+      - "55432:5432"
+    command: ["postgres", "-c", "track_io_timing=on", "-c", "max_connections=120"]
+    cpus: 1.5
+    volumes:
+      - ./source-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./results:/results
+    healthcheck:
+      # The image starts a temporary postmaster while running init scripts. Require
+      # the final PID 1 postmaster so clients cannot race the intentional restart.
+      test: ["CMD-SHELL", "test \"$$(head -1 $$PGDATA/postmaster.pid)\" = 1 && pg_isready -U postgres -d workloadguard"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+  destination:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: workloadguard
+    ports:
+      - "55433:5432"
+    command: ["postgres", "-c", "track_io_timing=on", "-c", "max_connections=80"]
+    cpus: 1.5
+    depends_on:
+      source:
+        condition: service_healthy
+    volumes:
+      - ./destination-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test \"$$(head -1 $$PGDATA/postmaster.pid)\" = 1 && pg_isready -U postgres -d workloadguard"]
+      interval: 1s
+      timeout: 3s
+      retries: 60

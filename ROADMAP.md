@@ -43,6 +43,18 @@ destination (4 vCPU = 2 physical cores) through `postgres_fdw`. It shaped this p
 
 The most important milestone. Avoid adding major features until it produces evidence.
 
+### Implemented proof slice
+
+- Separate source and destination PostgreSQL containers.
+- Concurrent pgbench application traffic with per-transaction latency logs.
+- Traffic-only, conservative fixed, tuned fixed, and adaptive comparisons.
+- Repeated runs with alternating strategy order.
+- Source/destination count, range, and content checksum validation.
+- JSON/Markdown report with TPS, p95/p99, extraction throughput, and an explicit pass/fail bar.
+
+This local slice is under `benchmarks/proof/`. The ordinary-adaptive versus deadline-aware
+scheduler comparison, host CPU/I/O capture, and Aurora validation remain open.
+
 Compare these strategies:
 - fixed concurrency, at the **best fixed setting found by `sweep`** (not an arbitrary one);
 - conservative fixed concurrency;

@@ -161,6 +161,12 @@ The destination credential needs permission to execute the approved extraction S
 
 For a real PostgreSQL smoke test, see [`benchmarks/README.md`](benchmarks/README.md). The included fixture verifies correctness and recovery plumbing; it is not yet a four-strategy performance comparison and must not be used to claim latency or cost improvements.
 
+The first v0.3 source-protection experiment is documented in
+[`benchmarks/proof/README.md`](benchmarks/proof/README.md). It runs separate source and
+destination databases, concurrent pgbench traffic, repeated fixed/adaptive comparisons,
+transaction latency percentiles, and deterministic correctness checks. Local results remain
+development evidence, not an Aurora or production claim.
+
 ## Safety notes
 
 - A lower admission limit does not stop already-running statements.

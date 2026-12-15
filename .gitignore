@@ -1,6 +1,9 @@
 /target/
 /.workloadguard/
 **/.runs/
+/benchmarks/proof/results/
+/benchmarks/proof/generated/
+__pycache__/
 .env
 
 
