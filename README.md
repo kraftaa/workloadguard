@@ -2,6 +2,18 @@
 
 WorkloadGuard is an adaptive, deadline-aware admission controller and extraction runner for analytical SQL executed against PostgreSQL. It protects the source by deciding **when** approved work can begin; PostgreSQL and `postgres_fdw` remain in the data path.
 
+## What the experiment found
+
+![Repeated local benchmark comparing application p99 and analytical throughput](evidence/local-v0.3/comparison.svg)
+
+Across three repeated local trials, adaptive control retained **80.6%** of tuned-fixed
+analytical throughput. Its median application p99 was **9.30 ms**, compared with **8.57 ms**
+for traffic alone and **11.94 ms** for tuned fixed concurrency. Every analytical copy completed
+with matching count, range, and content checksums.
+
+These are synthetic Docker results using a deterministic active-session CPU proxy—not an Aurora
+or production-savings claim. See the [methodology, ranges, and limitations](evidence/local-v0.3/).
+
 This repository is an MVP. It implements:
 
 - strict YAML validation, environment interpolation, dependency-cycle checks, and immutable year partitions;

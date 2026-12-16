@@ -77,7 +77,7 @@
   <text x="790" y="345" class="label" text-anchor="end">Tuned fixed</text>
   <rect x="800" y="324" width="259" height="28" rx="4" class="fixed"/>
   <line x1="997" y1="338" x2="1095" y2="338" class="range"/><line x1="997" y1="332" x2="997" y2="344" class="cap"/><line x1="1095" y1="332" x2="1095" y2="344" class="cap"/>
-  <text x="1125" y="344" class="value" text-anchor="end">259k</text>
+  <text x="1125" y="316" class="value" text-anchor="end">259k</text>
 
   <text x="790" y="425" class="label" text-anchor="end">Adaptive</text>
   <rect x="800" y="404" width="209" height="28" rx="4" class="adaptive"/>
