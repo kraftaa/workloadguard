@@ -1,7 +1,7 @@
 name: Release
 
-# Ordinary pushes do not run this workflow. Push a tag such as v0.3.0 only
-# when a feature is ready to publish.
+# Ordinary pushes do not run this workflow. Push a version tag only when a
+# release is ready to publish.
 on:
   push:
     tags: ["v*"]
