@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "evidence_id": "local-v0.3-2026-12-15",
+  "generated_at": "2026-12-15T13:44:21.609474Z",
+  "benchmark_commit": "f6d501d",
+  "source_report_sha256": "858298c8f8944fff9e827d439856274d2b91fb77109dc79a6763b079cf62c7dd",
+  "scope": "local synthetic development evidence",
+  "environment": {
+    "database": "PostgreSQL 17",
+    "topology": "separate Docker source and destination",
+    "source_cpu_limit": 1.5,
+    "destination_cpu_limit": 1.5,
+    "cpu_pressure_signal": {
+      "kind": "deterministic test proxy",
+      "definition": "min(100, active source sessions * 7)",
+      "host_cpu_measurement": false
+    }
+  },
+  "parameters": {
+    "repeats": 3,
+    "pgbench_duration_seconds": 30,
+    "pgbench_clients": 8,
+    "warmup_seconds": 2.0,
+    "rows_copied_per_analytical_trial": 3000000,
+    "partitions": 12,
+    "tuned_fixed_concurrency": 2,
+    "adaptive_min_concurrency": 1,
+    "adaptive_max_concurrency": 4
+  },
+  "strategies": {
+    "traffic_only": {
+      "application_p99_ms": {"min": 7.92385, "median": 8.56745, "max": 9.00878},
+      "analytical_rows_per_second": null,
+      "all_correct": true
+    },
+    "fixed_conservative": {
+      "concurrency": 1,
+      "application_p99_ms": {"min": 8.019, "median": 10.77554, "max": 16.943},
+      "analytical_rows_per_second": {"min": 184638.76, "median": 188134.66, "max": 235175.76},
+      "all_correct": true
+    },
+    "fixed_best": {
+      "concurrency": 2,
+      "application_p99_ms": {"min": 9.19056, "median": 11.93696, "max": 15.11226},
+      "analytical_rows_per_second": {"min": 197439.03, "median": 259435.07, "max": 294888.98},
+      "all_correct": true
+    },
+    "adaptive": {
+      "observed_concurrency": {"min": 1, "max": 2},
+      "application_p99_ms": {"min": 8.12394, "median": 9.30464, "max": 10.61411},
+      "analytical_rows_per_second": {"min": 194971.74, "median": 209149.42, "max": 227822.12},
+      "all_correct": true
+    }
+  },
+  "derived_comparison": {
+    "adaptive_throughput_percent_of_tuned_fixed": 80.62,
+    "adaptive_p99_percent_above_traffic_only": 8.60,
+    "adaptive_p99_percent_below_tuned_fixed": 22.05
+  },
+  "acceptance": {
+    "maximum_adaptive_p99_increase_over_traffic_only": 0.30,
+    "minimum_adaptive_throughput_ratio_vs_tuned_fixed": 0.80,
+    "correctness_passed": true,
+    "application_p99_passed": true,
+    "analytical_throughput_passed": true,
+    "passed": true
+  },
+  "limitations": [
+    "CPU pressure is a deterministic active-session proxy, not host CPU.",
+    "This is a local Docker fixture, not Aurora or a production workload.",
+    "Three repeats are insufficient for a broad statistical claim.",
+    "No production savings or cost reduction is claimed."
+  ]
+}

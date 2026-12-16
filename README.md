@@ -219,6 +219,9 @@ destination databases, concurrent pgbench traffic, repeated fixed/adaptive compa
 transaction latency percentiles, and deterministic correctness checks. Local results remain
 development evidence, not an Aurora or production claim.
 
+A sanitized three-repeat result, chart, methodology, and explicit limitations are committed in
+[`evidence/local-v0.3/`](evidence/local-v0.3/). Raw benchmark logs remain ignored.
+
 ## Safety notes
 
 - A lower admission limit does not stop already-running statements.

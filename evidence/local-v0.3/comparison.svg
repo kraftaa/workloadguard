@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="650" viewBox="0 0 1200 650" role="img" aria-labelledby="title desc">
+  <title id="title">WorkloadGuard local v0.3 repeated benchmark</title>
+  <desc id="desc">Two horizontal bar charts compare median application p99 latency and median analytical throughput across traffic-only, conservative fixed, tuned fixed, and adaptive strategies. Thin lines show the minimum to maximum range across three trials.</desc>
+  <style>
+    text { font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; fill: #17212b; }
+    .title { font-size: 28px; font-weight: 700; }
+    .subtitle { font-size: 15px; fill: #52606d; }
+    .panel { font-size: 19px; font-weight: 700; }
+    .label { font-size: 14px; font-weight: 600; }
+    .value { font-size: 14px; font-weight: 700; }
+    .axis { stroke: #9aa5b1; stroke-width: 1; }
+    .grid { stroke: #e4e7eb; stroke-width: 1; }
+    .range { stroke: #17212b; stroke-width: 2; }
+    .cap { stroke: #17212b; stroke-width: 2; }
+    .traffic { fill: #9aa5b1; }
+    .conservative { fill: #f59e0b; }
+    .fixed { fill: #2563eb; }
+    .adaptive { fill: #16a36a; }
+    .note { font-size: 13px; fill: #52606d; }
+  </style>
+  <rect width="1200" height="650" fill="#ffffff"/>
+  <text x="60" y="55" class="title">Local source-protection benchmark</text>
+  <text x="60" y="82" class="subtitle">Medians across 3 trials · thin lines show min–max · PostgreSQL 17 Docker fixture</text>
+
+  <text x="60" y="130" class="panel">Application p99 latency</text>
+  <text x="550" y="130" class="subtitle" text-anchor="end">lower is better · milliseconds</text>
+  <line x1="200" y1="150" x2="200" y2="480" class="axis"/>
+  <line x1="289" y1="150" x2="289" y2="480" class="grid"/>
+  <line x1="378" y1="150" x2="378" y2="480" class="grid"/>
+  <line x1="467" y1="150" x2="467" y2="480" class="grid"/>
+  <line x1="556" y1="150" x2="556" y2="480" class="grid"/>
+  <text x="200" y="500" class="note" text-anchor="middle">0</text>
+  <text x="289" y="500" class="note" text-anchor="middle">5</text>
+  <text x="378" y="500" class="note" text-anchor="middle">10</text>
+  <text x="467" y="500" class="note" text-anchor="middle">15</text>
+  <text x="556" y="500" class="note" text-anchor="middle">20 ms</text>
+
+  <text x="190" y="185" class="label" text-anchor="end">Traffic only</text>
+  <rect x="200" y="164" width="152" height="28" rx="4" class="traffic"/>
+  <line x1="341" y1="178" x2="360" y2="178" class="range"/><line x1="341" y1="172" x2="341" y2="184" class="cap"/><line x1="360" y1="172" x2="360" y2="184" class="cap"/>
+  <text x="550" y="184" class="value" text-anchor="end">8.57</text>
+
+  <text x="190" y="265" class="label" text-anchor="end">Fixed conservative</text>
+  <rect x="200" y="244" width="192" height="28" rx="4" class="conservative"/>
+  <line x1="343" y1="258" x2="502" y2="258" class="range"/><line x1="343" y1="252" x2="343" y2="264" class="cap"/><line x1="502" y1="252" x2="502" y2="264" class="cap"/>
+  <text x="550" y="264" class="value" text-anchor="end">10.78</text>
+
+  <text x="190" y="345" class="label" text-anchor="end">Tuned fixed</text>
+  <rect x="200" y="324" width="212" height="28" rx="4" class="fixed"/>
+  <line x1="364" y1="338" x2="469" y2="338" class="range"/><line x1="364" y1="332" x2="364" y2="344" class="cap"/><line x1="469" y1="332" x2="469" y2="344" class="cap"/>
+  <text x="550" y="344" class="value" text-anchor="end">11.94</text>
+
+  <text x="190" y="425" class="label" text-anchor="end">Adaptive</text>
+  <rect x="200" y="404" width="166" height="28" rx="4" class="adaptive"/>
+  <line x1="345" y1="418" x2="389" y2="418" class="range"/><line x1="345" y1="412" x2="345" y2="424" class="cap"/><line x1="389" y1="412" x2="389" y2="424" class="cap"/>
+  <text x="550" y="424" class="value" text-anchor="end">9.30</text>
+
+  <text x="650" y="130" class="panel">Analytical throughput</text>
+  <text x="1135" y="130" class="subtitle" text-anchor="end">higher is better · thousand rows/s</text>
+  <line x1="800" y1="150" x2="800" y2="480" class="axis"/>
+  <line x1="900" y1="150" x2="900" y2="480" class="grid"/>
+  <line x1="1000" y1="150" x2="1000" y2="480" class="grid"/>
+  <line x1="1100" y1="150" x2="1100" y2="480" class="grid"/>
+  <text x="800" y="500" class="note" text-anchor="middle">0</text>
+  <text x="900" y="500" class="note" text-anchor="middle">100k</text>
+  <text x="1000" y="500" class="note" text-anchor="middle">200k</text>
+  <text x="1100" y="500" class="note" text-anchor="middle">300k</text>
+
+  <text x="790" y="185" class="label" text-anchor="end">Traffic only</text>
+  <text x="812" y="184" class="value">—</text>
+
+  <text x="790" y="265" class="label" text-anchor="end">Fixed conservative</text>
+  <rect x="800" y="244" width="188" height="28" rx="4" class="conservative"/>
+  <line x1="985" y1="258" x2="1035" y2="258" class="range"/><line x1="985" y1="252" x2="985" y2="264" class="cap"/><line x1="1035" y1="252" x2="1035" y2="264" class="cap"/>
+  <text x="1125" y="264" class="value" text-anchor="end">188k</text>
+
+  <text x="790" y="345" class="label" text-anchor="end">Tuned fixed</text>
+  <rect x="800" y="324" width="259" height="28" rx="4" class="fixed"/>
+  <line x1="997" y1="338" x2="1095" y2="338" class="range"/><line x1="997" y1="332" x2="997" y2="344" class="cap"/><line x1="1095" y1="332" x2="1095" y2="344" class="cap"/>
+  <text x="1125" y="344" class="value" text-anchor="end">259k</text>
+
+  <text x="790" y="425" class="label" text-anchor="end">Adaptive</text>
+  <rect x="800" y="404" width="209" height="28" rx="4" class="adaptive"/>
+  <line x1="995" y1="418" x2="1028" y2="418" class="range"/><line x1="995" y1="412" x2="995" y2="424" class="cap"/><line x1="1028" y1="412" x2="1028" y2="424" class="cap"/>
+  <text x="1125" y="424" class="value" text-anchor="end">209k</text>
+
+  <rect x="60" y="535" width="1075" height="75" rx="10" fill="#f4f7f9"/>
+  <text x="80" y="565" class="label">Result in this fixture</text>
+  <text x="80" y="590" class="note">Adaptive retained 80.6% of tuned-fixed throughput; median p99 was 8.6% above traffic-only and 22.1% below tuned fixed.</text>
+  <text x="1135" y="635" class="note" text-anchor="end">Synthetic local evidence · CPU pressure is an active-session proxy · not an Aurora or production claim</text>
+</svg>
