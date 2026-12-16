@@ -235,8 +235,8 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_field_like_sweep() {
-        // Shape of the first field run: 1.7x total, chunks ~40% slower.
+    fn summarizes_knee_shaped_sweep() {
+        // Synthetic knee-shaped scaling: total throughput rises while chunks slow down.
         let report = summarize(
             "s".into(),
             vec![

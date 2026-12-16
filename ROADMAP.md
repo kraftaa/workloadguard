@@ -14,20 +14,15 @@ The product loop:
 The FDW profiler is the entry point: it gives users value before they trust WorkloadGuard to
 control execution.
 
-## Field evidence so far
+## Design hypotheses
 
-A first real run copied about 30M rows from an Aurora PostgreSQL replica into an Aurora
-destination (4 vCPU = 2 physical cores) through `postgres_fdw`. It shaped this plan:
+This personal project tests three general PostgreSQL extraction hypotheses:
 
-- **The bottleneck was on the destination, not the source.** One stream ran at about 185k
-  rows/s. The destination was on CPU about 63% of the time, and the source sat idle about 70%
-  of the time between FETCHes. The two sides alternate and never overlap.
-- **Parallel chunks helped, then hit a hardware limit.** 4 chunks at once gave 1.7x in total,
-  but each chunk slowed about 40%. Several chunks on too few physical cores show as plain `cpu`,
-  so wait events can't tell this apart from a single busy session. It took instance CPU data
-  (Performance Insights / CloudWatch) and the instance's core count to explain it.
-- **The source was never under pressure,** so source-pressure control would have changed
-  nothing in this case.
+- The limiting resource may be the source, network, or destination, so source metrics alone are
+  insufficient.
+- Parallel chunks should help only until a shared CPU, storage, or network limit is reached.
+- Useful control therefore requires both bottleneck diagnosis and measurement of the concurrency
+  knee instead of assuming that more parallelism is always better.
 
 ## v0.2 — Diagnose
 
@@ -37,7 +32,7 @@ destination (4 vCPU = 2 physical cores) through `postgres_fdw`. It shaped this p
 - Clearly label low-confidence diagnoses. *(done)*
 - **`sweep` command (v0.2.x):** *(done)* run the same chunks at concurrency 1, 2, 4, ... and print one
   comparison table. It shows rows/s per chunk and in total, plus the scaling efficiency at each
-  step. This was the most useful manual step in the field run, and it is small to build.
+  step. This turns manual concurrency tuning into a repeatable measurement.
 
 ## v0.3 — Prove
 
@@ -64,8 +59,7 @@ Compare these strategies:
 Under at least two scenarios:
 - **source-bound:** concurrent pgbench application traffic on the source, where protecting the
   source matters;
-- **destination-bound:** the field-run case, where the source is idle and destination CPU
-  limits.
+- **destination-bound:** the source is idle while destination CPU limits throughput.
 
 What to measure:
 - repeated runs, with row-count and checksum validation;
@@ -73,7 +67,7 @@ What to measure:
 
 Supporting work:
 - **Throughput-aware concurrency:** stop adding chunks when rows/s per chunk falls faster than
-  total rows/s rises. This finds the knee the field run found by hand.
+  total rows/s rises. This finds the useful concurrency knee instead of guessing it.
 - **Minimal destination and host metrics:** destination pressure in the controller, and an
   instance CPU reader (CloudWatch) to flag "on CPU but slower". The benchmark needs these
   numbers anyway, so they move up from v0.5.
@@ -81,8 +75,8 @@ Supporting work:
 Rules for the result:
 - **Write the pass/fail bar before running.** For example: "application p99 rises at most X%,
   no deadline is missed, and throughput is at least Y% of the best fixed setting."
-- **At least one run on real Aurora.** Local PostgreSQL can't reproduce Aurora's shared storage.
-  The field run's largest disk wait, `IO:AuroraStorageLogAllocate`, is Aurora-specific.
+- **At least one approved Aurora experiment before making an Aurora claim.** Local PostgreSQL
+  cannot reproduce Aurora's shared storage or Aurora-specific wait events.
 
 ## v0.4 — Learn
 
