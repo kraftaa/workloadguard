@@ -20,9 +20,11 @@ use workloadguard::{
     executor::{Executor, TaskResult, validate_task_sql},
     incremental,
     metrics::{PostgresCollector, PressureCollector, PressureSnapshot, StaticCollector},
+    mirror::{self, PlanOptions},
     profile::Profiler,
     reporting::{self, RunReport},
     scheduler, sweep,
+    transport::{self, CopyOptions},
 };
 
 #[derive(Parser)]
@@ -79,6 +81,53 @@ enum Command {
         #[arg(long)]
         run_id: String,
     },
+    /// Inspect PostgreSQL catalogs and propose a conservative synchronization plan.
+    Mirror {
+        #[command(subcommand)]
+        command: MirrorCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum MirrorCommand {
+    /// Build a read-only source-to-target plan. This never creates or copies data.
+    Plan {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, value_delimiter = ',', default_value = "public")]
+        schema: Vec<String>,
+        #[arg(long, default_value_t = 64)]
+        small_table_mb: u64,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Experimentally stream one pre-created table through PostgreSQL binary COPY.
+    Copy {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "public")]
+        source_schema: String,
+        #[arg(long)]
+        source_table: String,
+        #[arg(long)]
+        target_schema: Option<String>,
+        #[arg(long)]
+        target_table: Option<String>,
+        /// Atomically truncate the target before copying.
+        #[arg(long, conflicts_with = "append")]
+        truncate_target: bool,
+        /// Explicitly allow copying into a non-empty target.
+        #[arg(long)]
+        append: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -89,6 +138,58 @@ async fn main() -> Result<()> {
         .compact()
         .init();
     let cli = Cli::parse();
+    if let Command::Mirror { command } = cli.command {
+        match command {
+            MirrorCommand::Plan {
+                source,
+                target,
+                schema,
+                small_table_mb,
+                json,
+            } => {
+                let options = PlanOptions::new(source, target, schema, small_table_mb)?;
+                let plan = mirror::build_plan(&options).await?;
+                mirror::print_plan(&plan, json)?;
+            }
+            MirrorCommand::Copy {
+                source,
+                target,
+                source_schema,
+                source_table,
+                target_schema,
+                target_table,
+                truncate_target,
+                append,
+                json,
+            } => {
+                let options = CopyOptions {
+                    source,
+                    target,
+                    target_schema: target_schema.unwrap_or_else(|| source_schema.clone()),
+                    target_table: target_table.unwrap_or_else(|| source_table.clone()),
+                    source_schema,
+                    source_table,
+                    truncate_target,
+                    append,
+                };
+                let result = transport::copy_table(&options).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else {
+                    println!(
+                        "copied {} rows ({:.1} MiB) in {:.3}s: {:.0} rows/s, {:.1} MiB/s",
+                        result.rows_copied,
+                        result.bytes_streamed as f64 / 1024.0 / 1024.0,
+                        result.duration_ms as f64 / 1000.0,
+                        result.rows_per_second,
+                        result.mib_per_second
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let config = Config::load(&cli.config)?;
     let validation_tasks = scheduler::expand(&config, Utc::now());
     for task in &validation_tasks {
@@ -137,6 +238,7 @@ async fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&reporting::load(&config.report_dir(), &run_id)?)?
         ),
+        Command::Mirror { .. } => unreachable!("mirror commands return before config loading"),
     }
     Ok(())
 }

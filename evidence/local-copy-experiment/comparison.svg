@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="480" viewBox="0 0 960 480" role="img" aria-labelledby="title desc">
+  <title id="title">FDW versus binary COPY local experiment</title>
+  <desc id="desc">Binary COPY has higher median throughput but also higher application p99 latency than postgres_fdw. Whiskers show min to max across three runs.</desc>
+  <rect width="960" height="480" fill="#ffffff"/>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .title { font-size: 22px; font-weight: 700; }
+    .subtitle { font-size: 13px; fill: #526078; }
+    .axis { stroke: #aab3c2; stroke-width: 1; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+    .label { font-size: 13px; }
+    .value { font-size: 14px; font-weight: 700; }
+    .tick { font-size: 11px; fill: #68758b; }
+    .whisker { stroke: #26364f; stroke-width: 3; }
+  </style>
+  <text x="40" y="36" class="title">Faster transport, greater source pressure</text>
+  <text x="40" y="58" class="subtitle">Synthetic local PostgreSQL 17 · medians and min–max ranges · three runs</text>
+
+  <text x="40" y="98" class="value">Analytical throughput</text>
+  <text x="40" y="116" class="subtitle">thousand rows per second · higher is better</text>
+  <line x1="70" y1="390" x2="430" y2="390" class="axis"/>
+  <line x1="70" y1="120" x2="70" y2="390" class="axis"/>
+  <line x1="70" y1="300" x2="430" y2="300" class="grid"/>
+  <line x1="70" y1="210" x2="430" y2="210" class="grid"/>
+  <line x1="70" y1="120" x2="430" y2="120" class="grid"/>
+  <text x="56" y="394" class="tick">0</text>
+  <text x="43" y="304" class="tick">100</text>
+  <text x="43" y="214" class="tick">200</text>
+  <text x="43" y="124" class="tick">300</text>
+  <rect x="130" y="242.4" width="90" height="147.6" rx="4" fill="#6f7f95"/>
+  <line x1="175" y1="213.2" x2="175" y2="243.7" class="whisker"/>
+  <line x1="164" y1="213.2" x2="186" y2="213.2" class="whisker"/>
+  <line x1="164" y1="243.7" x2="186" y2="243.7" class="whisker"/>
+  <text x="175" y="232" text-anchor="middle" class="value">164k</text>
+  <text x="175" y="414" text-anchor="middle" class="label">postgres_fdw</text>
+  <rect x="280" y="173.0" width="90" height="217.0" rx="4" fill="#2c7be5"/>
+  <line x1="325" y1="133.0" x2="325" y2="212.4" class="whisker"/>
+  <line x1="314" y1="133.0" x2="336" y2="133.0" class="whisker"/>
+  <line x1="314" y1="212.4" x2="336" y2="212.4" class="whisker"/>
+  <text x="325" y="163" text-anchor="middle" class="value">241k</text>
+  <text x="325" y="414" text-anchor="middle" class="label">Binary COPY</text>
+  <text x="250" y="450" text-anchor="middle" class="value" fill="#1767c0">+47% median throughput</text>
+
+  <text x="520" y="98" class="value">Application p99 latency</text>
+  <text x="520" y="116" class="subtitle">milliseconds · lower is better</text>
+  <line x1="550" y1="390" x2="920" y2="390" class="axis"/>
+  <line x1="550" y1="120" x2="550" y2="390" class="axis"/>
+  <line x1="550" y1="282" x2="920" y2="282" class="grid"/>
+  <line x1="550" y1="174" x2="920" y2="174" class="grid"/>
+  <text x="536" y="394" class="tick">0</text>
+  <text x="529" y="286" class="tick">10</text>
+  <text x="529" y="178" class="tick">20</text>
+  <rect x="585" y="257.7" width="75" height="132.3" rx="4" fill="#9aa6b8"/>
+  <line x1="622.5" y1="250.1" x2="622.5" y2="262.9" class="whisker"/>
+  <text x="622.5" y="247" text-anchor="middle" class="value">12.25</text>
+  <text x="622.5" y="414" text-anchor="middle" class="label">Traffic only</text>
+  <rect x="700" y="227.1" width="75" height="162.9" rx="4" fill="#6f7f95"/>
+  <line x1="737.5" y1="224.1" x2="737.5" y2="253.5" class="whisker"/>
+  <text x="737.5" y="214" text-anchor="middle" class="value">15.08</text>
+  <text x="737.5" y="414" text-anchor="middle" class="label">postgres_fdw</text>
+  <rect x="815" y="210.6" width="75" height="179.4" rx="4" fill="#e05a47"/>
+  <line x1="852.5" y1="163.4" x2="852.5" y2="211.0" class="whisker"/>
+  <text x="852.5" y="200" text-anchor="middle" class="value">16.61</text>
+  <text x="852.5" y="414" text-anchor="middle" class="label">Binary COPY</text>
+  <text x="737" y="450" text-anchor="middle" class="value" fill="#b33b2e">+10% p99 versus FDW · bar failed</text>
+</svg>

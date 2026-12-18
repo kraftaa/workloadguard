@@ -1,7 +1,7 @@
 # Roadmap
 
-WorkloadGuard is a PostgreSQL analytical-extraction profiler and adaptive controller, not a
-generic scheduler.
+WorkloadGuard is an adaptive control plane for PostgreSQL analytical data movement, not a
+generic scheduler or a general-purpose CDC replacement.
 
 The product loop:
 
@@ -13,6 +13,30 @@ The product loop:
 
 The FDW profiler is the entry point: it gives users value before they trust WorkloadGuard to
 control execution.
+
+## Source-aware mirror track
+
+The product-facing interface should let users describe what they want mirrored while preserving
+the adaptive controller as the differentiator. Build this as gated increments rather than
+promising a complete replication system:
+
+1. **Read-only `mirror plan`:** inspect source and target catalogs, choose a conservative
+   candidate strategy, and explain limitations. *(done)*
+2. **Transport experiment:** add direct streaming COPY alongside FDW and benchmark both under
+   identical application pressure and correctness checks. *(done locally: COPY was 47% faster,
+   but application p99 was 10% worse than FDW, so the latency bar failed)*
+3. **Adaptive chunked COPY:** split eligible tables into bounded ranges and admit each range using
+   the existing pressure controller. The next gate is retaining COPY's throughput benefit without
+   exceeding the latency bar.
+4. **One-shot mirror:** generate reviewed DDL/DML and execute a resumable snapshot only if adaptive
+   COPY passes the transport and latency gates.
+5. **Indexed incremental mode:** primary-key upserts using an explicitly approved watermark,
+   with separate delete reconciliation.
+6. **CDC integration:** consume an existing logical-decoding setup before attempting to create
+   or operate replication slots automatically.
+
+Automatic planning must stay explainable. A discovered `updated_at` column is only a candidate,
+not proof of reliable change capture; `xmin` remains an explicitly limited experimental mode.
 
 ## Design hypotheses
 

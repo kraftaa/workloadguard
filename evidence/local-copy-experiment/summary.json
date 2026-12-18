@@ -1,0 +1,39 @@
+{
+  "experiment": "single-stream postgres_fdw versus batched binary COPY",
+  "generated_at": "2026-12-18T21:35:46Z",
+  "environment": {
+    "postgres_major": 17,
+    "source_container_cpus": 1.5,
+    "destination_container_cpus": 1.5,
+    "source_rows": 3000000,
+    "pgbench_clients": 8,
+    "pgbench_threads": 4,
+    "application_window_seconds": 60,
+    "repeats": 3
+  },
+  "acceptance": {
+    "minimum_copy_throughput_gain_vs_fdw": 0.1,
+    "maximum_copy_p99_regression_vs_fdw": 0.05,
+    "checks": {
+      "correctness": true,
+      "copy_throughput": true,
+      "copy_application_p99": false
+    },
+    "passed": false
+  },
+  "strategies": {
+    "traffic_only": {
+      "application_p99_ms": { "median": 12.25086, "min": 11.76608, "max": 12.95623 }
+    },
+    "postgres_fdw": {
+      "analytical_rows_per_second": { "median": 163953.5941, "min": 162541.9832, "max": 195319.0297 },
+      "application_p99_ms": { "median": 15.08112, "min": 12.63824, "max": 15.36072 },
+      "all_correct": true
+    },
+    "binary_copy": {
+      "analytical_rows_per_second": { "median": 241129.6094, "min": 197284.0043, "max": 285527.1023 },
+      "application_p99_ms": { "median": 16.61043, "min": 16.5718, "max": 20.98364 },
+      "all_correct": true
+    }
+  }
+}

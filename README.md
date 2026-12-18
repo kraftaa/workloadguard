@@ -14,6 +14,55 @@ with matching count, range, and content checksums.
 These are synthetic Docker results using a deterministic active-session CPU proxy—not an Aurora
 or production-savings claim. See the [methodology, ranges, and limitations](evidence/local-v0.3/).
 
+## Source-aware mirroring (experimental)
+
+The next product direction is a source-aware synchronization controller: users describe what
+they want mirrored, while WorkloadGuard discovers a conservative execution strategy and keeps
+its adaptive source-protection logic at the center. The first increment is a read-only planner:
+
+```bash
+workloadguard mirror plan \
+  --source "$READER_DSN" \
+  --target "$ANALYTICS_DSN" \
+  --schema public
+```
+
+It inspects both PostgreSQL catalogs and explains whether each table is a candidate for full
+refresh, an indexed timestamp upsert with delete reconciliation, or a range-chunked snapshot.
+The planner does not generate or execute DDL/DML. An experimental `mirror copy` command can
+stream one pre-created, schema-compatible table through PostgreSQL binary COPY; it is a transport
+experiment, not yet an adaptive or resumable mirror engine. Use `--json` for machine-readable
+planner output.
+
+```bash
+workloadguard mirror copy \
+  --source "$READER_DSN" \
+  --target "$ANALYTICS_DSN" \
+  --source-schema public \
+  --source-table events \
+  --target-schema staging \
+  --target-table events
+```
+
+The command uses a repeatable-read source snapshot, requires exact copyable-column compatibility,
+and refuses a non-empty target unless `--append` or `--truncate-target` is explicit. Binary mode
+requires matching PostgreSQL major versions and server encodings. Benchmark it manually with
+`python3 benchmarks/transport/run.py`; it is not part of GitHub Actions.
+
+### What the transport experiment found
+
+![Local FDW versus binary COPY transport experiment](evidence/local-copy-experiment/comparison.svg)
+
+Across three synthetic local trials, binary COPY reached a median **241,130 rows/s** versus
+**163,954 rows/s** for FDW—approximately **47% higher throughput**. But application p99 was
+**16.61 ms** versus **15.08 ms** for FDW, approximately **10% worse**, so the predeclared
+5% latency-regression bar failed. Every copy passed count, range, and content checksums.
+
+The result supports COPY as a transport, not unthrottled COPY as a product. The next gate is
+bounded COPY chunks admitted by WorkloadGuard's pressure controller. This is synthetic Docker
+evidence, not an Aurora or production-savings claim; see the
+[method, ranges, and limitations](evidence/local-copy-experiment/).
+
 This repository is an MVP. It implements:
 
 - strict YAML validation, environment interpolation, dependency-cycle checks, and immutable year partitions;
@@ -213,6 +262,8 @@ workloadguard run
 workloadguard sweep --levels 1,2,4 --reset-sql FILE
 workloadguard resume --run-id UUID
 workloadguard report --run-id UUID
+workloadguard mirror plan --source DSN --target DSN [--schema public] [--json]
+workloadguard mirror copy --source DSN --target DSN --source-table TABLE [--truncate-target]
 ```
 
 `observe --iterations 0` continues until Ctrl-C. It records recommendations but executes no workload SQL.

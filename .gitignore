@@ -3,6 +3,7 @@
 **/.runs/
 /benchmarks/proof/results/
 /benchmarks/proof/generated/
+/benchmarks/transport/results/
 __pycache__/
 .env
 
