@@ -5,7 +5,7 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: workloadguard
     ports:
-      - "55432:5432"
+      - "${WG_SOURCE_PORT:-55432}:5432"
     command: ["postgres", "-c", "track_io_timing=on", "-c", "max_connections=120"]
     cpus: 1.5
     volumes:
@@ -24,7 +24,7 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: workloadguard
     ports:
-      - "55433:5432"
+      - "${WG_TARGET_PORT:-55433}:5432"
     command: ["postgres", "-c", "track_io_timing=on", "-c", "max_connections=80"]
     cpus: 1.5
     depends_on:

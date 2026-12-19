@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="520" viewBox="0 0 1080 520" role="img" aria-labelledby="title desc">
+  <title id="title">FDW and binary COPY chunking experiment</title>
+  <desc id="desc">Fixed chunks nearly match raw COPY throughput with lower application p99. Adaptive chunks have the lowest transfer p99 but miss the throughput-retention target. Whiskers show minimum to maximum across three runs.</desc>
+  <rect width="1080" height="520" fill="#ffffff"/>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #172033; }
+    .title { font-size: 22px; font-weight: 700; }
+    .subtitle { font-size: 13px; fill: #526078; }
+    .axis { stroke: #aab3c2; stroke-width: 1; }
+    .grid { stroke: #e5e9f0; stroke-width: 1; }
+    .label { font-size: 12px; }
+    .value { font-size: 13px; font-weight: 700; }
+    .tick { font-size: 11px; fill: #68758b; }
+    .whisker { stroke: #26364f; stroke-width: 3; }
+  </style>
+  <text x="40" y="36" class="title">Fixed chunks are the current sweet spot</text>
+  <text x="40" y="58" class="subtitle">Synthetic local PostgreSQL 17 · medians and min–max ranges · three runs</text>
+
+  <text x="40" y="98" class="value">Analytical throughput</text>
+  <text x="40" y="116" class="subtitle">thousand rows per second · higher is better</text>
+  <line x1="65" y1="420" x2="520" y2="420" class="axis"/>
+  <line x1="65" y1="120" x2="65" y2="420" class="axis"/>
+  <line x1="65" y1="345" x2="520" y2="345" class="grid"/>
+  <line x1="65" y1="270" x2="520" y2="270" class="grid"/>
+  <line x1="65" y1="195" x2="520" y2="195" class="grid"/>
+  <line x1="65" y1="120" x2="520" y2="120" class="grid"/>
+  <text x="51" y="424" class="tick">0</text>
+  <text x="38" y="349" class="tick">100</text>
+  <text x="38" y="274" class="tick">200</text>
+  <text x="38" y="199" class="tick">300</text>
+  <text x="38" y="124" class="tick">400</text>
+
+  <rect x="85" y="289.8" width="75" height="130.2" rx="4" fill="#7b8798"/>
+  <line x1="122.5" y1="264.7" x2="122.5" y2="294.4" class="whisker"/>
+  <line x1="112" y1="264.7" x2="133" y2="264.7" class="whisker"/>
+  <line x1="112" y1="294.4" x2="133" y2="294.4" class="whisker"/>
+  <text x="122.5" y="279" text-anchor="middle" class="value">174k</text>
+  <text x="122.5" y="444" text-anchor="middle" class="label">FDW</text>
+
+  <rect x="195" y="190.0" width="75" height="230.0" rx="4" fill="#2c7be5"/>
+  <line x1="232.5" y1="145.8" x2="232.5" y2="208.0" class="whisker"/>
+  <line x1="222" y1="145.8" x2="243" y2="145.8" class="whisker"/>
+  <line x1="222" y1="208.0" x2="243" y2="208.0" class="whisker"/>
+  <text x="232.5" y="180" text-anchor="middle" class="value">307k</text>
+  <text x="232.5" y="444" text-anchor="middle" class="label">Raw COPY</text>
+
+  <rect x="305" y="192.0" width="75" height="228.0" rx="4" fill="#2f9e73"/>
+  <line x1="342.5" y1="177.5" x2="342.5" y2="204.3" class="whisker"/>
+  <line x1="332" y1="177.5" x2="353" y2="177.5" class="whisker"/>
+  <line x1="332" y1="204.3" x2="353" y2="204.3" class="whisker"/>
+  <text x="342.5" y="167" text-anchor="middle" class="value">304k</text>
+  <text x="342.5" y="444" text-anchor="middle" class="label">Fixed chunks</text>
+
+  <rect x="415" y="257.1" width="75" height="162.9" rx="4" fill="#e39a35"/>
+  <line x1="452.5" y1="230.8" x2="452.5" y2="268.2" class="whisker"/>
+  <line x1="442" y1="230.8" x2="463" y2="230.8" class="whisker"/>
+  <line x1="442" y1="268.2" x2="463" y2="268.2" class="whisker"/>
+  <text x="452.5" y="247" text-anchor="middle" class="value">217k</text>
+  <text x="452.5" y="444" text-anchor="middle" class="label">Adaptive</text>
+  <text x="287" y="486" text-anchor="middle" class="value" fill="#a5640d">Adaptive retained 71% of raw COPY · 80% gate failed</text>
+
+  <text x="575" y="98" class="value">Application p99 latency</text>
+  <text x="575" y="116" class="subtitle">milliseconds · lower is better</text>
+  <line x1="600" y1="420" x2="1040" y2="420" class="axis"/>
+  <line x1="600" y1="120" x2="600" y2="420" class="axis"/>
+  <line x1="600" y1="326.3" x2="1040" y2="326.3" class="grid"/>
+  <line x1="600" y1="232.5" x2="1040" y2="232.5" class="grid"/>
+  <line x1="600" y1="138.8" x2="1040" y2="138.8" class="grid"/>
+  <text x="586" y="424" class="tick">0</text>
+  <text x="579" y="330" class="tick">5</text>
+  <text x="572" y="236" class="tick">10</text>
+  <text x="572" y="143" class="tick">15</text>
+
+  <rect x="620" y="220.8" width="62" height="199.2" rx="4" fill="#a1aaba"/>
+  <line x1="651" y1="208.7" x2="651" y2="251.8" class="whisker"/>
+  <text x="651" y="199" text-anchor="middle" class="value">10.62</text>
+  <text x="651" y="444" text-anchor="middle" class="label">Traffic</text>
+
+  <rect x="705" y="172.0" width="62" height="248.0" rx="4" fill="#7b8798"/>
+  <line x1="736" y1="144.5" x2="736" y2="196.2" class="whisker"/>
+  <text x="736" y="134" text-anchor="middle" class="value">13.23</text>
+  <text x="736" y="444" text-anchor="middle" class="label">FDW</text>
+
+  <rect x="790" y="167.5" width="62" height="252.5" rx="4" fill="#2c7be5"/>
+  <line x1="821" y1="140.3" x2="821" y2="233.4" class="whisker"/>
+  <text x="821" y="130" text-anchor="middle" class="value">13.47</text>
+  <text x="821" y="444" text-anchor="middle" class="label">Raw COPY</text>
+
+  <rect x="875" y="196.1" width="62" height="223.9" rx="4" fill="#2f9e73"/>
+  <line x1="906" y1="182.1" x2="906" y2="235.0" class="whisker"/>
+  <text x="906" y="172" text-anchor="middle" class="value">11.94</text>
+  <text x="906" y="444" text-anchor="middle" class="label">Fixed</text>
+
+  <rect x="960" y="214.2" width="62" height="205.8" rx="4" fill="#e39a35"/>
+  <line x1="991" y1="171.6" x2="991" y2="257.9" class="whisker"/>
+  <text x="991" y="162" text-anchor="middle" class="value">10.98</text>
+  <text x="991" y="444" text-anchor="middle" class="label">Adaptive</text>
+  <text x="820" y="486" text-anchor="middle" class="value" fill="#1d7554">Fixed and adaptive both improved p99 versus FDW</text>
+</svg>

@@ -24,7 +24,7 @@ use workloadguard::{
     profile::Profiler,
     reporting::{self, RunReport},
     scheduler, sweep,
-    transport::{self, CopyOptions},
+    transport::{self, ChunkedCopyOptions, CopyOptions},
 };
 
 #[derive(Parser)]
@@ -127,6 +127,27 @@ enum MirrorCommand {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+        /// Indexed integer column used to divide the table into resumable ranges.
+        #[arg(long, requires = "immutable_source")]
+        chunk_key: Option<String>,
+        /// Initial/fixed key-range width. Requires --chunk-key.
+        #[arg(long, requires = "chunk_key", default_value_t = 250_000)]
+        chunk_rows: u64,
+        /// Adapt future range widths using protection settings from --config.
+        #[arg(long, requires = "chunk_key")]
+        adaptive: bool,
+        #[arg(long, requires = "adaptive", default_value_t = 25_000)]
+        min_chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 1_000_000)]
+        max_chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 2.0)]
+        target_chunk_seconds: f64,
+        /// Required acknowledgement: ranges use separate source snapshots.
+        #[arg(long, requires = "chunk_key")]
+        immutable_source: bool,
+        /// Reuse this id to resume completed range checkpoints.
+        #[arg(long, requires = "chunk_key")]
+        run_id: Option<String>,
     },
 }
 
@@ -138,6 +159,7 @@ async fn main() -> Result<()> {
         .compact()
         .init();
     let cli = Cli::parse();
+    let config_path = cli.config.clone();
     if let Command::Mirror { command } = cli.command {
         match command {
             MirrorCommand::Plan {
@@ -161,6 +183,14 @@ async fn main() -> Result<()> {
                 truncate_target,
                 append,
                 json,
+                chunk_key,
+                chunk_rows,
+                adaptive,
+                min_chunk_rows,
+                max_chunk_rows,
+                target_chunk_seconds,
+                immutable_source,
+                run_id,
             } => {
                 let options = CopyOptions {
                     source,
@@ -172,18 +202,72 @@ async fn main() -> Result<()> {
                     truncate_target,
                     append,
                 };
-                let result = transport::copy_table(&options).await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&result)?);
+                if let Some(chunk_key) = chunk_key {
+                    let run_id = run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+                    if adaptive {
+                        let adaptive_config = Config::load(&config_path)?;
+                        if adaptive_config.source.connection != options.source
+                            || adaptive_config.destination.connection != options.target
+                        {
+                            bail!(
+                                "adaptive COPY requires --source/--target to match the configured source and destination"
+                            );
+                        }
+                        let collector =
+                            PostgresCollector::connect(adaptive_config.source.clone()).await?;
+                        let mut controller = Controller::new(
+                            adaptive_config.protection,
+                            adaptive_config.execution.clone(),
+                        );
+                        let chunked = ChunkedCopyOptions {
+                            copy: options,
+                            run_id,
+                            chunk_key,
+                            initial_chunk_rows: chunk_rows,
+                            min_chunk_rows,
+                            max_chunk_rows,
+                            target_chunk_seconds,
+                            immutable_source,
+                            metrics_interval_seconds: adaptive_config
+                                .execution
+                                .metrics_interval_seconds,
+                        };
+                        let result = transport::copy_table_chunked(
+                            &chunked,
+                            Some(&collector),
+                            Some(&mut controller),
+                        )
+                        .await?;
+                        print_chunked_copy_result(&result, json)?;
+                    } else {
+                        let chunked = ChunkedCopyOptions {
+                            copy: options,
+                            run_id,
+                            chunk_key,
+                            initial_chunk_rows: chunk_rows,
+                            min_chunk_rows: chunk_rows,
+                            max_chunk_rows: chunk_rows,
+                            target_chunk_seconds,
+                            immutable_source,
+                            metrics_interval_seconds: 1,
+                        };
+                        let result = transport::copy_table_chunked(&chunked, None, None).await?;
+                        print_chunked_copy_result(&result, json)?;
+                    }
                 } else {
-                    println!(
-                        "copied {} rows ({:.1} MiB) in {:.3}s: {:.0} rows/s, {:.1} MiB/s",
-                        result.rows_copied,
-                        result.bytes_streamed as f64 / 1024.0 / 1024.0,
-                        result.duration_ms as f64 / 1000.0,
-                        result.rows_per_second,
-                        result.mib_per_second
-                    );
+                    let result = transport::copy_table(&options).await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&result)?);
+                    } else {
+                        println!(
+                            "copied {} rows ({:.1} MiB) in {:.3}s: {:.0} rows/s, {:.1} MiB/s",
+                            result.rows_copied,
+                            result.bytes_streamed as f64 / 1024.0 / 1024.0,
+                            result.duration_ms as f64 / 1000.0,
+                            result.rows_per_second,
+                            result.mib_per_second
+                        );
+                    }
                 }
             }
         }
@@ -239,6 +323,24 @@ async fn main() -> Result<()> {
             serde_json::to_string_pretty(&reporting::load(&config.report_dir(), &run_id)?)?
         ),
         Command::Mirror { .. } => unreachable!("mirror commands return before config loading"),
+    }
+    Ok(())
+}
+
+fn print_chunked_copy_result(result: &transport::ChunkedCopyResult, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(result)?);
+    } else {
+        println!(
+            "run {}: streamed {} rows ({} total checkpointed) across {} chunks over {:.3}s: {:.0} rows/s{}",
+            result.run_id,
+            result.rows_streamed_this_invocation,
+            result.rows_copied,
+            result.chunks.len(),
+            result.duration_ms as f64 / 1000.0,
+            result.rows_per_second,
+            if result.adaptive { " (adaptive)" } else { "" }
+        );
     }
     Ok(())
 }

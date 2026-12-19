@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -24,8 +25,13 @@ RESULTS = HERE / "results"
 PGBENCH_RESULTS = PROOF / "results"
 COMPOSE = ["docker", "compose", "-f", str(PROOF / "docker-compose.yml")]
 BINARY = ROOT / "target" / "debug" / "workloadguard"
-SOURCE_DSN = "postgres://postgres:postgres@127.0.0.1:55432/workloadguard"
-TARGET_DSN = "postgres://postgres:postgres@127.0.0.1:55433/workloadguard"
+SOURCE_PORT = int(os.environ.get("WORKLOADGUARD_SOURCE_PORT", "55434"))
+TARGET_PORT = int(os.environ.get("WORKLOADGUARD_TARGET_PORT", "55435"))
+os.environ["WG_SOURCE_PORT"] = str(SOURCE_PORT)
+os.environ["WG_TARGET_PORT"] = str(TARGET_PORT)
+SOURCE_DSN = f"postgres://postgres:postgres@127.0.0.1:{SOURCE_PORT}/workloadguard"
+TARGET_DSN = f"postgres://postgres:postgres@127.0.0.1:{TARGET_PORT}/workloadguard"
+ADAPTIVE_CONFIG = RESULTS / "adaptive-copy.yaml"
 
 
 def command(
@@ -65,6 +71,22 @@ def psql(service: str, sql: str) -> str:
         capture=True,
     )
     return result.stdout.strip()
+
+
+def initialize_pgbench() -> None:
+    compose(
+        "exec",
+        "-T",
+        "source",
+        "pgbench",
+        "-i",
+        "-s",
+        "10",
+        "-U",
+        "postgres",
+        "-d",
+        "workloadguard",
+    )
 
 
 def percentile(values: list[float], quantile: float) -> float:
@@ -155,10 +177,51 @@ class Trial:
     pipeline_seconds: float | None
     analytical_rows_per_second: float | None
     checksum_ok: bool | None
+    transport_details: dict | None
 
 
-def run_transport(strategy: str, row_count: int) -> tuple[float, float]:
+def write_adaptive_config() -> None:
+    ADAPTIVE_CONFIG.write_text(
+        f"""version: 1
+source:
+  connection: {SOURCE_DSN}
+  provider: postgres
+  metrics:
+    cpu_percent_query: "SELECT LEAST(100.0, count(*) FILTER (WHERE pid <> pg_backend_pid() AND state = 'active') * 7.0)::float8 FROM pg_stat_activity"
+    replication_lag_seconds_query: "SELECT 0.0::float8"
+destination:
+  connection: {TARGET_DSN}
+protection:
+  cpu_target_percent: 50
+  cpu_hard_limit_percent: 90
+  max_replication_lag_seconds: 10
+  max_extraction_connections: 1
+  max_metrics_age_seconds: 30
+  fail_closed: true
+  active_sessions_target: 8
+  required_metrics: [cpu_percent, replication_lag_seconds]
+execution:
+  deadline_minutes: 5
+  min_concurrency: 1
+  max_concurrency: 1
+  initial_concurrency: 1
+  cooldown_seconds: 1
+  metrics_interval_seconds: 1
+  statement_timeout_seconds: 180
+workloads:
+  - name: validation_only
+    sql_file: ../../proof/sql/events.sql
+    estimated_seconds: 30
+report:
+  formats: [json]
+  directory: .runs
+"""
+    )
+
+
+def run_transport(strategy: str, row_count: int) -> tuple[float, float, dict | None]:
     started = time.perf_counter()
+    details: dict | None = None
     if strategy == "fdw":
         psql(
             "destination",
@@ -166,27 +229,53 @@ def run_transport(strategy: str, row_count: int) -> tuple[float, float]:
             "INSERT INTO staging.events SELECT id, created_at, kind, payload "
             "FROM foreign_source.events; COMMIT;",
         )
-    elif strategy == "binary_copy":
+    elif strategy in ("binary_copy", "fixed_chunk_copy", "adaptive_chunk_copy"):
+        prefix = [str(BINARY)]
+        if strategy == "adaptive_chunk_copy":
+            prefix.extend(["--config", str(ADAPTIVE_CONFIG)])
+        args = [
+            *prefix,
+            "mirror",
+            "copy",
+            "--source",
+            SOURCE_DSN,
+            "--target",
+            TARGET_DSN,
+            "--source-schema",
+            "fixture_source",
+            "--source-table",
+            "events",
+            "--target-schema",
+            "staging",
+            "--target-table",
+            "events",
+            "--truncate-target",
+            "--json",
+        ]
+        if strategy != "binary_copy":
+            args.extend(
+                [
+                    "--chunk-key",
+                    "id",
+                    "--chunk-rows",
+                    "250000",
+                    "--immutable-source",
+                ]
+            )
+        if strategy == "adaptive_chunk_copy":
+            args.extend(
+                [
+                    "--adaptive",
+                    "--min-chunk-rows",
+                    "25000",
+                    "--max-chunk-rows",
+                    "1000000",
+                    "--target-chunk-seconds",
+                    "2",
+                ]
+            )
         result = command(
-            [
-                str(BINARY),
-                "mirror",
-                "copy",
-                "--source",
-                SOURCE_DSN,
-                "--target",
-                TARGET_DSN,
-                "--source-schema",
-                "fixture_source",
-                "--source-table",
-                "events",
-                "--target-schema",
-                "staging",
-                "--target-table",
-                "events",
-                "--truncate-target",
-                "--json",
-            ],
+            args,
             capture=True,
         )
         payload = json.loads(result.stdout)
@@ -194,10 +283,23 @@ def run_transport(strategy: str, row_count: int) -> tuple[float, float]:
             raise RuntimeError(
                 f"binary COPY reported {payload['rows_copied']} rows; expected {row_count}"
             )
+        if "chunks" in payload:
+            details = {
+                "run_id": payload["run_id"],
+                "chunk_count": len(payload["chunks"]),
+                "requested_chunk_rows": [
+                    chunk["requested_chunk_rows"] for chunk in payload["chunks"]
+                ],
+                "decision_reasons": [
+                    chunk.get("decision", {}).get("reason")
+                    for chunk in payload["chunks"]
+                    if chunk.get("decision")
+                ],
+            }
     else:
         raise ValueError(f"unknown transport {strategy}")
     seconds = time.perf_counter() - started
-    return seconds, row_count / seconds
+    return seconds, row_count / seconds, details
 
 
 def trial(
@@ -218,8 +320,11 @@ def trial(
     pipeline_seconds: float | None = None
     rows_per_second: float | None = None
     checksum_ok: bool | None = None
+    transport_details: dict | None = None
     if strategy != "traffic_only":
-        pipeline_seconds, rows_per_second = run_transport(strategy, row_count)
+        pipeline_seconds, rows_per_second, transport_details = run_transport(
+            strategy, row_count
+        )
         if process.poll() is not None:
             output, _ = process.communicate()
             raise RuntimeError(
@@ -239,6 +344,7 @@ def trial(
         pipeline_seconds=pipeline_seconds,
         analytical_rows_per_second=rows_per_second,
         checksum_ok=checksum_ok,
+        transport_details=transport_details,
     )
 
 
@@ -248,10 +354,19 @@ def median(values: Iterable[float | None]) -> float:
 
 
 def summarize(
-    trials: list[Trial], min_gain: float, max_p99_regression: float
+    trials: list[Trial],
+    min_gain: float,
+    min_adaptive_rate_ratio: float,
+    max_adaptive_p99_regression: float,
 ) -> dict:
     strategies: dict[str, dict] = {}
-    for name in ("traffic_only", "fdw", "binary_copy"):
+    for name in (
+        "traffic_only",
+        "fdw",
+        "binary_copy",
+        "fixed_chunk_copy",
+        "adaptive_chunk_copy",
+    ):
         selected = [item for item in trials if item.strategy == name]
         strategies[name] = {
             "runs": len(selected),
@@ -266,12 +381,18 @@ def summarize(
         }
     fdw = strategies["fdw"]
     copy = strategies["binary_copy"]
+    adaptive = strategies["adaptive_chunk_copy"]
     checks = {
-        "correctness": fdw["all_correct"] and copy["all_correct"],
+        "correctness": all(
+            strategies[name]["all_correct"]
+            for name in ("fdw", "binary_copy", "fixed_chunk_copy", "adaptive_chunk_copy")
+        ),
         "copy_throughput": copy["analytical_rows_per_second"]
         >= fdw["analytical_rows_per_second"] * (1.0 + min_gain),
-        "copy_application_p99": copy["application_p99_ms"]
-        <= fdw["application_p99_ms"] * (1.0 + max_p99_regression),
+        "adaptive_throughput": adaptive["analytical_rows_per_second"]
+        >= copy["analytical_rows_per_second"] * min_adaptive_rate_ratio,
+        "adaptive_application_p99": adaptive["application_p99_ms"]
+        <= fdw["application_p99_ms"] * (1.0 + max_adaptive_p99_regression),
     }
     return {"strategies": strategies, "checks": checks, "passed": all(checks.values())}
 
@@ -281,6 +402,8 @@ def markdown(report: dict) -> str:
         "traffic_only": "Traffic only",
         "fdw": "postgres_fdw",
         "binary_copy": "Binary COPY",
+        "fixed_chunk_copy": "Fixed chunk COPY",
+        "adaptive_chunk_copy": "Adaptive chunk COPY",
     }
     lines = [
         "# WorkloadGuard transport experiment",
@@ -321,7 +444,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--clients", type=int, default=8)
     parser.add_argument("--warmup", type=float, default=2.0)
     parser.add_argument("--min-copy-throughput-gain", type=float, default=0.10)
-    parser.add_argument("--max-copy-p99-regression", type=float, default=0.05)
+    parser.add_argument("--min-adaptive-rate-ratio", type=float, default=0.80)
+    parser.add_argument("--max-adaptive-p99-regression", type=float, default=0.05)
     parser.add_argument("--keep", action="store_true")
     return parser.parse_args()
 
@@ -334,31 +458,26 @@ def main() -> int:
         )
     RESULTS.mkdir(parents=True, exist_ok=True)
     PGBENCH_RESULTS.mkdir(parents=True, exist_ok=True)
+    write_adaptive_config()
     command(["cargo", "build", "--locked", "--quiet"])
-    compose("up", "-d", "--wait")
     try:
-        compose(
-            "exec",
-            "-T",
-            "source",
-            "pgbench",
-            "-i",
-            "-s",
-            "10",
-            "-U",
-            "postgres",
-            "-d",
-            "workloadguard",
-        )
+        compose("up", "-d", "--wait")
         source_checksum = psql(
             "source", CHECKSUM_SQL.format(table="fixture_source.events")
         )
         row_count = int(source_checksum.split("|", 1)[0])
         trials: list[Trial] = []
-        base_order = ["traffic_only", "fdw", "binary_copy"]
+        base_order = [
+            "traffic_only",
+            "fdw",
+            "binary_copy",
+            "fixed_chunk_copy",
+            "adaptive_chunk_copy",
+        ]
         for repeat in range(1, args.repeat + 1):
             order = base_order if repeat % 2 else list(reversed(base_order))
             for strategy in order:
+                initialize_pgbench()
                 print(
                     f"\n=== repeat {repeat}/{args.repeat}: {strategy} ===", flush=True
                 )
@@ -380,7 +499,8 @@ def main() -> int:
             "summary": summarize(
                 trials,
                 args.min_copy_throughput_gain,
-                args.max_copy_p99_regression,
+                args.min_adaptive_rate_ratio,
+                args.max_adaptive_p99_regression,
             ),
         }
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

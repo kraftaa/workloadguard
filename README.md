@@ -30,9 +30,10 @@ workloadguard mirror plan \
 It inspects both PostgreSQL catalogs and explains whether each table is a candidate for full
 refresh, an indexed timestamp upsert with delete reconciliation, or a range-chunked snapshot.
 The planner does not generate or execute DDL/DML. An experimental `mirror copy` command can
-stream one pre-created, schema-compatible table through PostgreSQL binary COPY; it is a transport
-experiment, not yet an adaptive or resumable mirror engine. Use `--json` for machine-readable
-planner output.
+stream one pre-created, schema-compatible table through PostgreSQL binary COPY. Indexed integer
+ranges add durable checkpoints and optional pressure-adaptive chunk sizes. This is still a
+one-table transport experiment, not an automatic replication engine. Use `--json` for
+machine-readable output.
 
 ```bash
 workloadguard mirror copy \
@@ -44,10 +45,27 @@ workloadguard mirror copy \
   --target-table events
 ```
 
+For a source table that will not change during the run, fixed ranges make the copy resumable:
+
+```bash
+workloadguard mirror copy \
+  --source "$READER_DSN" --target "$ANALYTICS_DSN" \
+  --source-schema public --source-table events \
+  --target-schema staging --target-table events \
+  --truncate-target --chunk-key id --chunk-rows 250000 \
+  --immutable-source --run-id events-snapshot-1
+```
+
+Add `--adaptive` and provide the normal WorkloadGuard `--config` before `mirror` to resize future
+ranges from the configured source-pressure signals. Reusing the same `--run-id` skips ranges whose
+target rows and checkpoint committed together.
+
 The command uses a repeatable-read source snapshot, requires exact copyable-column compatibility,
 and refuses a non-empty target unless `--append` or `--truncate-target` is explicit. Binary mode
-requires matching PostgreSQL major versions and server encodings. Benchmark it manually with
-`python3 benchmarks/transport/run.py`; it is not part of GitHub Actions.
+requires matching PostgreSQL major versions and server encodings. Range mode additionally requires
+a NOT NULL integer key leading a valid btree or BRIN index, permission for `pg_control_system()`,
+and the explicit `--immutable-source` acknowledgement because each range uses a separate snapshot.
+Benchmark it manually with `python3 benchmarks/transport/run.py`; it is not part of GitHub Actions.
 
 ### What the transport experiment found
 
@@ -58,10 +76,24 @@ Across three synthetic local trials, binary COPY reached a median **241,130 rows
 **16.61 ms** versus **15.08 ms** for FDW, approximately **10% worse**, so the predeclared
 5% latency-regression bar failed. Every copy passed count, range, and content checksums.
 
-The result supports COPY as a transport, not unthrottled COPY as a product. The next gate is
-bounded COPY chunks admitted by WorkloadGuard's pressure controller. This is synthetic Docker
-evidence, not an Aurora or production-savings claim; see the
+The result supports COPY as a transport, not unthrottled COPY as a product. This is synthetic
+Docker evidence, not an Aurora or production-savings claim; see the
 [method, ranges, and limitations](evidence/local-copy-experiment/).
+
+### What the chunking experiment found
+
+![Local FDW, raw COPY, fixed chunk, and adaptive chunk experiment](evidence/local-adaptive-copy/comparison.svg)
+
+Across three new synthetic local trials, fixed 250,000-key chunks reached **303,968 rows/s**—99%
+of raw COPY's **306,675 rows/s**—while application p99 fell to **11.94 ms**, versus **13.47 ms**
+for raw COPY and **13.23 ms** for FDW. Adaptive chunks reduced p99 further to **10.98 ms**, but
+throughput fell to **217,144 rows/s**, only 71% of raw COPY, so the predeclared 80% retention gate
+failed. All transfers passed count, range, and content checksums.
+
+The practical result is that fixed resumable chunks are the strongest current mode. The adaptive
+controller protected latency but over-throttled to its 25,000-row minimum under the deterministic
+pressure proxy; it needs hysteresis or a learned minimum before becoming the default. See the
+[method, exact ranges, and limitations](evidence/local-adaptive-copy/).
 
 This repository is an MVP. It implements:
 

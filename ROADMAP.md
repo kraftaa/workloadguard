@@ -25,11 +25,12 @@ promising a complete replication system:
 2. **Transport experiment:** add direct streaming COPY alongside FDW and benchmark both under
    identical application pressure and correctness checks. *(done locally: COPY was 47% faster,
    but application p99 was 10% worse than FDW, so the latency bar failed)*
-3. **Adaptive chunked COPY:** split eligible tables into bounded ranges and admit each range using
-   the existing pressure controller. The next gate is retaining COPY's throughput benefit without
-   exceeding the latency bar.
-4. **One-shot mirror:** generate reviewed DDL/DML and execute a resumable snapshot only if adaptive
-   COPY passes the transport and latency gates.
+3. **Adaptive chunked COPY:** split eligible tables into bounded ranges, checkpoint them atomically,
+   and admit each range using the existing pressure controller. *(implemented locally; fixed chunks
+   retained 99% of raw COPY throughput with lower p99, while adaptive chunks passed the latency bar
+   but retained only 71% of raw COPY throughput and therefore failed the 80% throughput gate)*
+4. **Tune, then one-shot mirror:** add chunk-size hysteresis or a measured minimum, repeat the gate,
+   and generate reviewed DDL/DML for a resumable snapshot only after adaptive COPY passes both bars.
 5. **Indexed incremental mode:** primary-key upserts using an explicitly approved watermark,
    with separate delete reconciliation.
 6. **CDC integration:** consume an existing logical-decoding setup before attempting to create

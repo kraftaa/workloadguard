@@ -1,0 +1,58 @@
+{
+  "experiment": "postgres_fdw versus raw, fixed-chunk, and adaptive-chunk binary COPY",
+  "generated_at": "2026-12-19T11:47:53Z",
+  "environment": {
+    "postgres_major": 17,
+    "source_container_cpus": 1.5,
+    "destination_container_cpus": 1.5,
+    "source_rows": 3000000,
+    "pgbench_clients": 8,
+    "pgbench_threads": 4,
+    "application_window_seconds": 60,
+    "repeats": 3,
+    "cpu_pressure_signal": "deterministic active-session proxy"
+  },
+  "acceptance": {
+    "minimum_raw_copy_throughput_gain_vs_fdw": 0.1,
+    "minimum_adaptive_throughput_ratio_vs_raw_copy": 0.8,
+    "maximum_adaptive_p99_regression_vs_fdw": 0.05,
+    "checks": {
+      "correctness": true,
+      "raw_copy_throughput": true,
+      "adaptive_throughput": false,
+      "adaptive_application_p99": true
+    },
+    "passed": false
+  },
+  "strategies": {
+    "traffic_only": {
+      "application_p99_ms": { "median": 10.62371, "min": 8.97232, "max": 11.27048 }
+    },
+    "postgres_fdw": {
+      "analytical_rows_per_second": { "median": 173549.9786, "min": 167514.8685, "max": 207042.9823 },
+      "application_p99_ms": { "median": 13.2274, "min": 11.93824, "max": 14.691 },
+      "all_correct": true
+    },
+    "binary_copy": {
+      "analytical_rows_per_second": { "median": 306674.6224, "min": 282672.0047, "max": 365577.0237 },
+      "application_p99_ms": { "median": 13.46827, "min": 9.95419, "max": 14.91718 },
+      "all_correct": true
+    },
+    "fixed_chunk_copy": {
+      "analytical_rows_per_second": { "median": 303968.2292, "min": 287579.6747, "max": 323297.273 },
+      "application_p99_ms": { "median": 11.94369, "min": 9.868, "max": 12.68712 },
+      "chunk_rows": 250000,
+      "all_correct": true
+    },
+    "adaptive_chunk_copy": {
+      "analytical_rows_per_second": { "median": 217144.1089, "min": 202459.5591, "max": 252258.9244 },
+      "application_p99_ms": { "median": 10.978, "min": 8.64754, "max": 13.24788 },
+      "initial_chunk_rows": 250000,
+      "minimum_chunk_rows": 25000,
+      "maximum_chunk_rows": 1000000,
+      "target_chunk_seconds": 2.0,
+      "chunk_counts": [105, 103, 102],
+      "all_correct": true
+    }
+  }
+}
