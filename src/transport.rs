@@ -110,6 +110,7 @@ async fn copy_table_inner(
         .context("connect to target PostgreSQL")?;
 
     verify_server_compatibility(&mut source, &mut target).await?;
+    verify_distinct_physical_table(&mut source, &mut target, options).await?;
     let source_columns = table_columns(&mut source, &options.source_schema, &options.source_table)
         .await
         .context("inspect source table")?;
@@ -285,6 +286,7 @@ pub async fn copy_table_chunked(
         .await
         .context("connect to target PostgreSQL")?;
     verify_server_compatibility(&mut source, &mut target).await?;
+    verify_distinct_physical_table(&mut source, &mut target, &options.copy).await?;
     let source_columns = table_columns(
         &mut source,
         &options.copy.source_schema,
@@ -310,11 +312,12 @@ pub async fn copy_table_chunked(
         .map(|column| quote_ident(&column.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let source_identity: String =
-        sqlx::query_scalar("SELECT system_identifier::text FROM pg_control_system()")
-            .fetch_one(&mut source)
-            .await
-            .context("read source system identity for resumable COPY")?;
+    let source_identity: String = sqlx::query_scalar(
+        "SELECT system_identifier::text || ':' || current_database() FROM pg_control_system()",
+    )
+    .fetch_one(&mut source)
+    .await
+    .context("read source system identity for resumable COPY")?;
     let bounds: (Option<i64>, Option<i64>) = sqlx::query_as(&format!(
         "SELECT min({key})::bigint, max({key})::bigint FROM {source_name}"
     ))
@@ -877,6 +880,32 @@ async fn verify_server_compatibility(
         bail!(
             "binary COPY requires matching server encodings (source {source_encoding}, target {target_encoding})"
         );
+    }
+    Ok(())
+}
+
+async fn verify_distinct_physical_table(
+    source: &mut PgConnection,
+    target: &mut PgConnection,
+    options: &CopyOptions,
+) -> Result<()> {
+    let source_identity: (String, String) = sqlx::query_as(
+        "SELECT system_identifier::text, current_database() FROM pg_control_system()",
+    )
+    .fetch_one(&mut *source)
+    .await
+    .context("read source database identity for COPY safety")?;
+    let target_identity: (String, String) = sqlx::query_as(
+        "SELECT system_identifier::text, current_database() FROM pg_control_system()",
+    )
+    .fetch_one(&mut *target)
+    .await
+    .context("read target database identity for COPY safety")?;
+    if source_identity == target_identity
+        && options.source_schema == options.target_schema
+        && options.source_table == options.target_table
+    {
+        bail!("source and target resolve to the same physical database table");
     }
     Ok(())
 }

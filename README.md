@@ -72,8 +72,10 @@ completed tables and resumes the active table's range checkpoints. Streaming COP
 small tables commits atomically with that table state. Tables run sequentially; the schema is not
 one cross-table source snapshot or one atomic destination transaction. Under `--adaptive`, a small
 table without an integer key uses one transaction, while a large unchunkable table is refused
-rather than copied without pressure-control boundaries. The source role must be allowed to call
-`pg_control_system()` so retries can verify that they still point at the same PostgreSQL cluster.
+rather than copied without pressure-control boundaries. Both database roles must be allowed to call
+`pg_control_system()` so WorkloadGuard can reject source/target aliases of the same physical table;
+the source identity is also stored so retries cannot silently switch PostgreSQL clusters or
+databases.
 
 For a pre-created target or lower-level transport experiments, `mirror copy` remains available:
 
@@ -90,11 +92,12 @@ Add `--adaptive` and provide the normal WorkloadGuard `--config` before `mirror`
 ranges from the configured source-pressure signals. Reusing the same `--run-id` skips ranges whose
 target rows and checkpoint committed together.
 
-Binary mode requires matching PostgreSQL major versions and server encodings. Range mode
-additionally requires a NOT NULL integer key leading a valid btree or BRIN index, permission for
-`pg_control_system()`, and the explicit `--immutable-source` acknowledgement because each range
-uses a separate snapshot. A table without an integer primary key falls back to one repeatable-read
-transaction and cannot use adaptive sizing or resume. Benchmark the transports manually with
+Binary mode requires matching PostgreSQL major versions and server encodings, and both roles need
+permission for `pg_control_system()` so aliased connections cannot target the source table. Range
+mode additionally requires a NOT NULL integer key leading a valid btree or BRIN index and the
+explicit `--immutable-source` acknowledgement because each range uses a separate snapshot. A table
+without an integer primary key falls back to one repeatable-read transaction and cannot use
+adaptive sizing or resume. Benchmark the transports manually with
 `python3 benchmarks/transport/run.py`; it is not part of GitHub Actions.
 
 ### What the transport experiment found

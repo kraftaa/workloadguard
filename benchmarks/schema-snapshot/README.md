@@ -3,6 +3,7 @@
 This disposable Docker test exercises the release-critical schema orchestration path:
 
 - automatic target creation for a small streaming table;
+- rejection of aliased connections to the same physical source/target table;
 - an intentional target constraint failure after the first chunk commits;
 - durable parent and per-table state after the failure;
 - resume with the same parent run ID, skipping both the completed small table and committed chunk;

@@ -348,6 +348,7 @@ pub async fn prepare_snapshot_target(options: &SnapshotTargetOptions) -> Result<
     )
     .context("connect to source and target PostgreSQL databases")?;
     verify_snapshot_compatibility(&source, &target).await?;
+    verify_distinct_snapshot_table(&source, &target, options).await?;
 
     let (columns, primary_key) =
         snapshot_source_definition(&source, &options.source_schema, &options.source_table).await?;
@@ -433,6 +434,7 @@ pub async fn preflight_snapshot_source(options: &SnapshotTargetOptions) -> Resul
     )
     .context("connect to source and target PostgreSQL databases")?;
     verify_snapshot_compatibility(&source, &target).await?;
+    verify_distinct_snapshot_table(&source, &target, options).await?;
     let (columns, primary_key) =
         snapshot_source_definition(&source, &options.source_schema, &options.source_table).await?;
     let target_exists: bool = sqlx::query_scalar(
@@ -539,6 +541,32 @@ async fn verify_snapshot_compatibility(source: &PgPool, target: &PgPool) -> Resu
     Ok(())
 }
 
+async fn verify_distinct_snapshot_table(
+    source: &PgPool,
+    target: &PgPool,
+    options: &SnapshotTargetOptions,
+) -> Result<()> {
+    let source_identity: (String, String) = sqlx::query_as(
+        "SELECT system_identifier::text, current_database() FROM pg_control_system()",
+    )
+    .fetch_one(source)
+    .await
+    .context("read source database identity for snapshot safety")?;
+    let target_identity: (String, String) = sqlx::query_as(
+        "SELECT system_identifier::text, current_database() FROM pg_control_system()",
+    )
+    .fetch_one(target)
+    .await
+    .context("read target database identity for snapshot safety")?;
+    if source_identity == target_identity
+        && options.source_schema == options.target_schema
+        && options.source_table == options.target_table
+    {
+        bail!("source and target resolve to the same physical database table");
+    }
+    Ok(())
+}
+
 pub struct SchemaSnapshotState {
     pool: PgPool,
     run_id: String,
@@ -558,11 +586,12 @@ impl SchemaSnapshotState {
             PgPool::connect(target_connection)
         )
         .context("connect to source and target for schema snapshot state")?;
-        let source_identity: String =
-            sqlx::query_scalar("SELECT system_identifier::text FROM pg_control_system()")
-                .fetch_one(&source)
-                .await
-                .context("read source system identity for schema snapshot")?;
+        let source_identity: String = sqlx::query_scalar(
+            "SELECT system_identifier::text || ':' || current_database() FROM pg_control_system()",
+        )
+        .fetch_one(&source)
+        .await
+        .context("read source system/database identity for schema snapshot")?;
         sqlx::query("CREATE SCHEMA IF NOT EXISTS workloadguard")
             .execute(&target)
             .await?;

@@ -25,6 +25,8 @@ jobs:
           name="workloadguard-${GITHUB_REF_NAME}-x86_64-linux"
           bin=target/x86_64-unknown-linux-musl/release/workloadguard
           "$bin" --version
+          version=$("$bin" --version | awk '{print $2}')
+          test "v$version" = "$GITHUB_REF_NAME"
           file "$bin" | grep -q "static" || { file "$bin"; exit 1; }
           mkdir dist && cp "$bin" dist/
           tar -C dist -czf "$name.tar.gz" workloadguard

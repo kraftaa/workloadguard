@@ -114,6 +114,33 @@ def main() -> int:
             "SELECT g, md5(g::text) FROM generate_series(1,100000) g; "
             "ANALYZE schema_source.a_lookup; ANALYZE schema_source.z_events;",
         )
+        aliased_source = SOURCE_DSN.replace("127.0.0.1", "localhost")
+        same_table = command(
+            [
+                str(BINARY),
+                "mirror",
+                "snapshot",
+                "--source",
+                SOURCE_DSN,
+                "--target",
+                aliased_source,
+                "--source-schema",
+                "schema_source",
+                "--source-table",
+                "z_events",
+                "--replace-existing",
+                "--immutable-source",
+            ],
+            capture=True,
+            check=False,
+        )
+        require(same_table.returncode != 0, "same physical table snapshot succeeded")
+        require(
+            "same physical database table" in same_table.stderr,
+            f"unexpected same-table error: {same_table.stderr}",
+        )
+        source_rows = psql("source", "SELECT count(*) FROM schema_source.z_events;")
+        require(source_rows == "100000", "same-table guard allowed source mutation")
         psql(
             "destination",
             "CREATE SCHEMA schema_target; "
