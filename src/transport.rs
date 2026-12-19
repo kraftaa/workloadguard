@@ -805,6 +805,12 @@ fn validate_options(options: &CopyOptions) -> Result<()> {
     if options.truncate_target && options.append {
         bail!("--truncate-target and --append are mutually exclusive");
     }
+    if options.source == options.target
+        && options.source_schema == options.target_schema
+        && options.source_table == options.target_table
+    {
+        bail!("source and target resolve to the same connection and table");
+    }
     Ok(())
 }
 
@@ -930,6 +936,13 @@ mod tests {
         let mut value = options();
         value.truncate_target = true;
         value.append = true;
+        assert!(validate_options(&value).is_err());
+    }
+
+    #[test]
+    fn rejects_copying_a_table_onto_itself() {
+        let mut value = options();
+        value.target = value.source.clone();
         assert!(validate_options(&value).is_err());
     }
 

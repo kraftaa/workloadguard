@@ -29,23 +29,32 @@ workloadguard mirror plan \
 
 It inspects both PostgreSQL catalogs and explains whether each table is a candidate for full
 refresh, an indexed timestamp upsert with delete reconciliation, or a range-chunked snapshot.
-The planner does not generate or execute DDL/DML. An experimental `mirror copy` command can
-stream one pre-created, schema-compatible table through PostgreSQL binary COPY. Indexed integer
-ranges add durable checkpoints and optional pressure-adaptive chunk sizes. This is still a
-one-table transport experiment, not an automatic replication engine. Use `--json` for
-machine-readable output.
+The plan itself remains read-only. The recommended one-table execution path is `mirror snapshot`:
 
 ```bash
-workloadguard mirror copy \
+workloadguard --config config.yaml mirror snapshot \
   --source "$READER_DSN" \
   --target "$ANALYTICS_DSN" \
   --source-schema public \
   --source-table events \
   --target-schema staging \
-  --target-table events
+  --adaptive \
+  --immutable-source \
+  --run-id events-snapshot-1
 ```
 
-For a source table that will not change during the run, fixed ranges make the copy resumable:
+This command discovers the strategy, creates a missing target schema/table, selects a single
+integer primary key automatically, and runs the checkpointed COPY engine. Reusing the same
+`--run-id` skips ranges whose target rows and checkpoint committed together. It refuses to replace
+a populated target for a new run unless `--replace-existing` is explicit. If `--run-id` is omitted,
+the generated value is printed to stderr before copying so an interrupted run can be resumed.
+
+Automatic target creation intentionally produces a minimal analytical table: copyable built-in
+columns, nullability, and the primary key. It does not recreate defaults, identity behavior,
+secondary indexes, foreign keys, checks, triggers, grants, partitioning, generated columns, or
+extension/custom types. Create and review the target yourself when those are required.
+
+For a pre-created target or lower-level transport experiments, `mirror copy` remains available:
 
 ```bash
 workloadguard mirror copy \
@@ -60,12 +69,12 @@ Add `--adaptive` and provide the normal WorkloadGuard `--config` before `mirror`
 ranges from the configured source-pressure signals. Reusing the same `--run-id` skips ranges whose
 target rows and checkpoint committed together.
 
-The command uses a repeatable-read source snapshot, requires exact copyable-column compatibility,
-and refuses a non-empty target unless `--append` or `--truncate-target` is explicit. Binary mode
-requires matching PostgreSQL major versions and server encodings. Range mode additionally requires
-a NOT NULL integer key leading a valid btree or BRIN index, permission for `pg_control_system()`,
-and the explicit `--immutable-source` acknowledgement because each range uses a separate snapshot.
-Benchmark it manually with `python3 benchmarks/transport/run.py`; it is not part of GitHub Actions.
+Binary mode requires matching PostgreSQL major versions and server encodings. Range mode
+additionally requires a NOT NULL integer key leading a valid btree or BRIN index, permission for
+`pg_control_system()`, and the explicit `--immutable-source` acknowledgement because each range
+uses a separate snapshot. A table without an integer primary key falls back to one repeatable-read
+transaction and cannot use adaptive sizing or resume. Benchmark the transports manually with
+`python3 benchmarks/transport/run.py`; it is not part of GitHub Actions.
 
 ### What the transport experiment found
 
@@ -97,6 +106,7 @@ it remains experimental and restricted to immutable-source snapshots. See the tr
 
 This repository is an MVP. It implements:
 
+- read-only mirror planning plus one-table target creation and immutable-source snapshot execution;
 - strict YAML validation, environment interpolation, dependency-cycle checks, and immutable year partitions;
 - PostgreSQL session/wait/connection metrics plus configurable scalar queries for CPU, lag, and latency;
 - fail-closed stale-metric and hard-limit handling with AIMD admission control;
@@ -295,6 +305,7 @@ workloadguard sweep --levels 1,2,4 --reset-sql FILE
 workloadguard resume --run-id UUID
 workloadguard report --run-id UUID
 workloadguard mirror plan --source DSN --target DSN [--schema public] [--json]
+workloadguard mirror snapshot --source DSN --target DSN --source-table TABLE --immutable-source
 workloadguard mirror copy --source DSN --target DSN --source-table TABLE [--truncate-target]
 ```
 
@@ -304,7 +315,10 @@ workloadguard mirror copy --source DSN --target DSN --source-table TABLE [--trun
 
 Start with validation and observe-only reports. Then use a non-production PostgreSQL environment, verify FDW remote predicate pushdown with `EXPLAIN VERBOSE`, and test interruption, duplicates, late-arriving data, timeouts, stale telemetry, and deadline infeasibility. Static partitions must be immutable; `xmin` workloads have the narrower insert/update consistency model documented above.
 
-The destination credential needs permission to execute the approved extraction SQL and create/use the `workloadguard` schema. The source monitoring credential needs access to `pg_stat_activity`; grant only the visibility your operating policy permits. Reports omit DSNs and SQL text.
+The destination credential needs permission to execute the approved extraction SQL and create/use
+the `workloadguard` schema. Automatic snapshots additionally need permission to create the chosen
+target schema/table. The source monitoring credential needs access to `pg_stat_activity`; grant
+only the visibility your operating policy permits. Reports omit DSNs and SQL text.
 
 For a real PostgreSQL smoke test, see [`benchmarks/README.md`](benchmarks/README.md). The included fixture verifies correctness and recovery plumbing; it is not yet a four-strategy performance comparison and must not be used to claim latency or cost improvements.
 

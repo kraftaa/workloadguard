@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
@@ -104,6 +104,44 @@ enum MirrorCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Create a compatible target table if needed and copy one immutable source snapshot.
+    Snapshot {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "public")]
+        source_schema: String,
+        #[arg(long)]
+        source_table: String,
+        #[arg(long)]
+        target_schema: Option<String>,
+        #[arg(long)]
+        target_table: Option<String>,
+        /// Explicitly replace rows in an existing target table for a new run.
+        #[arg(long)]
+        replace_existing: bool,
+        /// Adapt integer-key range sizes using protection settings from --config.
+        #[arg(long)]
+        adaptive: bool,
+        #[arg(long, default_value_t = 250_000)]
+        chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 25_000)]
+        min_chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 1_000_000)]
+        max_chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 2.0)]
+        target_chunk_seconds: f64,
+        /// Required acknowledgement: resumable ranges use separate source snapshots.
+        #[arg(long, required = true)]
+        immutable_source: bool,
+        /// Reuse this id to resume committed integer-key ranges.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Experimentally stream one pre-created table through PostgreSQL binary COPY.
     Copy {
         #[arg(long)]
@@ -173,6 +211,43 @@ async fn main() -> Result<()> {
                 let options = PlanOptions::new(source, target, schema, small_table_mb)?;
                 let plan = mirror::build_plan(&options).await?;
                 mirror::print_plan(&plan, json)?;
+            }
+            MirrorCommand::Snapshot {
+                source,
+                target,
+                source_schema,
+                source_table,
+                target_schema,
+                target_table,
+                replace_existing,
+                adaptive,
+                chunk_rows,
+                min_chunk_rows,
+                max_chunk_rows,
+                target_chunk_seconds,
+                immutable_source,
+                run_id,
+                json,
+            } => {
+                snapshot_table(
+                    &config_path,
+                    source,
+                    target,
+                    source_schema,
+                    source_table,
+                    target_schema,
+                    target_table,
+                    replace_existing,
+                    adaptive,
+                    chunk_rows,
+                    min_chunk_rows,
+                    max_chunk_rows,
+                    target_chunk_seconds,
+                    immutable_source,
+                    run_id,
+                    json,
+                )
+                .await?;
             }
             MirrorCommand::Copy {
                 source,
@@ -344,6 +419,200 @@ fn print_chunked_copy_result(result: &transport::ChunkedCopyResult, json: bool) 
         );
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn snapshot_table(
+    config_path: &Path,
+    source: String,
+    target: String,
+    source_schema: String,
+    source_table: String,
+    target_schema: Option<String>,
+    target_table: Option<String>,
+    replace_existing: bool,
+    adaptive: bool,
+    chunk_rows: u64,
+    min_chunk_rows: u64,
+    max_chunk_rows: u64,
+    target_chunk_seconds: f64,
+    immutable_source: bool,
+    run_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let target_schema = target_schema.unwrap_or_else(|| source_schema.clone());
+    let target_table = target_table.unwrap_or_else(|| source_table.clone());
+    if source == target && source_schema == target_schema && source_table == target_table {
+        bail!("source and target resolve to the same connection and table");
+    }
+    let plan_options = PlanOptions::new(
+        source.clone(),
+        target.clone(),
+        vec![source_schema.clone()],
+        64,
+    )?;
+    let plan = mirror::build_plan(&plan_options).await?;
+    let mut entry = plan
+        .into_iter()
+        .find(|entry| entry.schema == source_schema && entry.table == source_table)
+        .with_context(|| {
+            format!("source table {source_schema}.{source_table} was not discovered")
+        })?;
+    if chunk_rows == 0 {
+        bail!("--chunk-rows must be greater than zero");
+    }
+    if adaptive
+        && (min_chunk_rows == 0
+            || min_chunk_rows > chunk_rows
+            || chunk_rows > max_chunk_rows
+            || !target_chunk_seconds.is_finite()
+            || target_chunk_seconds <= 0.0)
+    {
+        bail!(
+            "adaptive snapshot requires positive chunk sizes with min <= initial <= max and a positive target duration"
+        );
+    }
+    if run_id.as_ref().is_some_and(|value| value.trim().is_empty()) {
+        bail!("--run-id cannot be empty");
+    }
+    if entry.chunk_key.is_none() && adaptive {
+        bail!(
+            "adaptive snapshot requires a single smallint, integer, or bigint primary key; omit --adaptive for a single-transaction snapshot"
+        );
+    }
+    if entry.chunk_key.is_none() && run_id.is_some() {
+        bail!("--run-id requires an integer primary key because streaming COPY is not resumable");
+    }
+    let adaptive_config = if adaptive {
+        let config = Config::load(config_path)?;
+        if config.source.connection != source || config.destination.connection != target {
+            bail!(
+                "adaptive snapshot requires --source/--target to match the configured source and destination"
+            );
+        }
+        Some(config)
+    } else {
+        None
+    };
+    let preparation = mirror::prepare_snapshot_target(&mirror::SnapshotTargetOptions {
+        source: source.clone(),
+        target: target.clone(),
+        source_schema: source_schema.clone(),
+        source_table: source_table.clone(),
+        target_schema: target_schema.clone(),
+        target_table: target_table.clone(),
+    })
+    .await?;
+    entry.target_exists = !preparation.target_created;
+    let copy = CopyOptions {
+        source: source.clone(),
+        target: target.clone(),
+        source_schema,
+        source_table,
+        target_schema,
+        target_table,
+        truncate_target: replace_existing,
+        append: false,
+    };
+
+    if let Some(chunk_key) = entry.chunk_key.clone() {
+        let run_id = run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        eprintln!("snapshot run id: {run_id}");
+        let chunked = ChunkedCopyOptions {
+            copy,
+            run_id,
+            chunk_key,
+            initial_chunk_rows: chunk_rows,
+            min_chunk_rows: if adaptive { min_chunk_rows } else { chunk_rows },
+            max_chunk_rows: if adaptive { max_chunk_rows } else { chunk_rows },
+            target_chunk_seconds,
+            immutable_source,
+            metrics_interval_seconds: 1,
+        };
+        let result = if adaptive {
+            let adaptive_config = adaptive_config
+                .as_ref()
+                .context("adaptive snapshot configuration is missing")?;
+            let collector = PostgresCollector::connect(adaptive_config.source.clone()).await?;
+            let mut controller = Controller::new(
+                adaptive_config.protection.clone(),
+                adaptive_config.execution.clone(),
+            );
+            let mut chunked = chunked;
+            chunked.metrics_interval_seconds = adaptive_config.execution.metrics_interval_seconds;
+            transport::copy_table_chunked(&chunked, Some(&collector), Some(&mut controller))
+                .await
+                .map_err(snapshot_copy_error)?
+        } else {
+            transport::copy_table_chunked(&chunked, None, None)
+                .await
+                .map_err(snapshot_copy_error)?
+        };
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "plan": entry,
+                    "target": preparation,
+                    "mode": if adaptive { "adaptive_chunked_copy" } else { "fixed_chunked_copy" },
+                    "copy": result,
+                }))?
+            );
+        } else {
+            println!(
+                "{} target {}",
+                if preparation.target_created {
+                    "created"
+                } else {
+                    "using"
+                },
+                preparation.target
+            );
+            print_chunked_copy_result(&result, false)?;
+        }
+    } else {
+        let result = transport::copy_table(&copy)
+            .await
+            .map_err(snapshot_copy_error)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "plan": entry,
+                    "target": preparation,
+                    "mode": "streaming_copy",
+                    "copy": result,
+                }))?
+            );
+        } else {
+            println!(
+                "{} target {}",
+                if preparation.target_created {
+                    "created"
+                } else {
+                    "using"
+                },
+                preparation.target
+            );
+            println!(
+                "copied {} rows in {:.3}s: {:.0} rows/s",
+                result.rows_copied,
+                result.duration_ms as f64 / 1000.0,
+                result.rows_per_second
+            );
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_copy_error(error: anyhow::Error) -> anyhow::Error {
+    if error.to_string().contains("target table is not empty") {
+        anyhow!(
+            "target table is not empty; pass --replace-existing for a new snapshot or reuse the original --run-id to resume"
+        )
+    } else {
+        error
+    }
 }
 
 async fn collector(config: &Config, file: Option<&Path>) -> Result<Box<dyn PressureCollector>> {
