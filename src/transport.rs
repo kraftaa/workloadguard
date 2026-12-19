@@ -12,6 +12,7 @@ use crate::{
 };
 
 const COPY_BATCH_BYTES: usize = 1024 * 1024;
+const PRESSURE_CLEAR_SAMPLES: u8 = 3;
 
 pub struct CopyOptions {
     pub source: String,
@@ -339,6 +340,7 @@ pub async fn copy_table_chunked(
 
     let mut lower = range_start;
     let mut chunk_rows = options.initial_chunk_rows;
+    let mut chunk_sizer = AdaptiveChunkSizer::new(options);
     let mut results = Vec::new();
     while lower < range_end {
         if let Some(checkpoint) = load_copy_checkpoint(&mut target, &options.run_id, lower).await? {
@@ -382,11 +384,7 @@ pub async fn copy_table_chunked(
         )
         .await?;
         if adaptive {
-            chunk_rows = next_chunk_rows(
-                chunk_rows,
-                options.min_chunk_rows,
-                options.max_chunk_rows,
-                options.target_chunk_seconds,
+            chunk_rows = chunk_sizer.observe(
                 result.duration_ms,
                 result.decision.as_ref().map(|item| &item.reason),
             );
@@ -524,23 +522,55 @@ async fn copy_range_once(
     })
 }
 
-fn next_chunk_rows(
+struct AdaptiveChunkSizer {
     current: u64,
     minimum: u64,
     maximum: u64,
     target_seconds: f64,
-    duration_ms: u64,
-    reason: Option<&DecisionReason>,
-) -> u64 {
-    let actual_seconds = (duration_ms as f64 / 1000.0).max(0.001);
-    let ratio = (target_seconds / actual_seconds).clamp(0.5, 2.0);
-    let mut next = (current as f64 * ratio).round() as u64;
-    if reason == Some(&DecisionReason::UnderPressure) {
-        next = next.min(current / 2);
-    } else if reason == Some(&DecisionReason::SpareCapacity) {
-        next = next.max(current.saturating_add(current / 4));
+    pressure_latched: bool,
+    clear_samples: u8,
+}
+
+impl AdaptiveChunkSizer {
+    fn new(options: &ChunkedCopyOptions) -> Self {
+        Self {
+            current: options.initial_chunk_rows,
+            minimum: options.min_chunk_rows,
+            maximum: options.max_chunk_rows,
+            target_seconds: options.target_chunk_seconds,
+            pressure_latched: false,
+            clear_samples: 0,
+        }
     }
-    next.clamp(minimum, maximum)
+
+    fn observe(&mut self, duration_ms: u64, reason: Option<&DecisionReason>) -> u64 {
+        if reason == Some(&DecisionReason::UnderPressure) {
+            if !self.pressure_latched {
+                self.current = (self.current / 2).max(self.minimum);
+                self.pressure_latched = true;
+            }
+            self.clear_samples = 0;
+            return self.current;
+        }
+
+        if self.pressure_latched {
+            self.clear_samples = self.clear_samples.saturating_add(1);
+            if self.clear_samples < PRESSURE_CLEAR_SAMPLES {
+                return self.current;
+            }
+            self.pressure_latched = false;
+            self.clear_samples = 0;
+        }
+
+        let actual_seconds = (duration_ms as f64 / 1000.0).max(0.001);
+        let ratio = (self.target_seconds / actual_seconds).clamp(0.5, 2.0);
+        let mut next = (self.current as f64 * ratio).round() as u64;
+        if reason == Some(&DecisionReason::SpareCapacity) {
+            next = next.max(self.current.saturating_add(self.current / 4));
+        }
+        self.current = next.clamp(self.minimum, self.maximum);
+        self.current
+    }
 }
 
 fn validate_chunked_options(
@@ -917,30 +947,58 @@ mod tests {
         assert!(verify_columns(&source, &target).is_err());
     }
 
+    fn chunk_options() -> ChunkedCopyOptions {
+        ChunkedCopyOptions {
+            copy: options(),
+            run_id: "run".into(),
+            chunk_key: "id".into(),
+            initial_chunk_rows: 200_000,
+            min_chunk_rows: 25_000,
+            max_chunk_rows: 1_000_000,
+            target_chunk_seconds: 2.0,
+            immutable_source: true,
+            metrics_interval_seconds: 1,
+        }
+    }
+
     #[test]
-    fn pressure_shrinks_the_next_chunk() {
+    fn repeated_pressure_shrinks_only_once() {
+        let mut sizer = AdaptiveChunkSizer::new(&chunk_options());
         assert_eq!(
-            next_chunk_rows(
-                200_000,
-                25_000,
-                1_000_000,
-                2.0,
-                500,
-                Some(&DecisionReason::UnderPressure),
-            ),
+            sizer.observe(500, Some(&DecisionReason::UnderPressure)),
+            100_000
+        );
+        assert_eq!(
+            sizer.observe(500, Some(&DecisionReason::UnderPressure)),
             100_000
         );
     }
 
     #[test]
-    fn duration_feedback_is_bounded() {
+    fn pressure_rearms_after_three_clear_samples() {
+        let mut sizer = AdaptiveChunkSizer::new(&chunk_options());
         assert_eq!(
-            next_chunk_rows(100_000, 25_000, 1_000_000, 2.0, 10_000, None),
+            sizer.observe(2_000, Some(&DecisionReason::UnderPressure)),
+            100_000
+        );
+        for _ in 0..2 {
+            assert_eq!(sizer.observe(2_000, Some(&DecisionReason::Stable)), 100_000);
+        }
+        assert_eq!(sizer.observe(2_000, Some(&DecisionReason::Stable)), 100_000);
+        assert_eq!(
+            sizer.observe(2_000, Some(&DecisionReason::UnderPressure)),
             50_000
         );
-        assert_eq!(
-            next_chunk_rows(100_000, 25_000, 150_000, 2.0, 100, None),
-            150_000
-        );
+    }
+
+    #[test]
+    fn duration_feedback_is_bounded() {
+        let mut options = chunk_options();
+        options.initial_chunk_rows = 100_000;
+        options.max_chunk_rows = 150_000;
+        let mut sizer = AdaptiveChunkSizer::new(&options);
+        assert_eq!(sizer.observe(10_000, None), 50_000);
+        sizer.current = 100_000;
+        assert_eq!(sizer.observe(100, None), 150_000);
     }
 }

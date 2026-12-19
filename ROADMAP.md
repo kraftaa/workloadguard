@@ -26,11 +26,11 @@ promising a complete replication system:
    identical application pressure and correctness checks. *(done locally: COPY was 47% faster,
    but application p99 was 10% worse than FDW, so the latency bar failed)*
 3. **Adaptive chunked COPY:** split eligible tables into bounded ranges, checkpoint them atomically,
-   and admit each range using the existing pressure controller. *(implemented locally; fixed chunks
-   retained 99% of raw COPY throughput with lower p99, while adaptive chunks passed the latency bar
-   but retained only 71% of raw COPY throughput and therefore failed the 80% throughput gate)*
-4. **Tune, then one-shot mirror:** add chunk-size hysteresis or a measured minimum, repeat the gate,
-   and generate reviewed DDL/DML for a resumable snapshot only after adaptive COPY passes both bars.
+   and admit each range using the existing pressure controller. *(implemented locally; the first
+   controller failed the throughput gate, then pressure hysteresis passed the unchanged gate with
+   89% of raw COPY throughput and application p99 13% below FDW)*
+4. **One-shot mirror:** generate reviewed DDL/DML and execute a resumable immutable-source snapshot
+   using the planner and gated adaptive COPY path.
 5. **Indexed incremental mode:** primary-key upserts using an explicitly approved watermark,
    with separate delete reconciliation.
 6. **CDC integration:** consume an existing logical-decoding setup before attempting to create

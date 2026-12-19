@@ -84,16 +84,16 @@ Docker evidence, not an Aurora or production-savings claim; see the
 
 ![Local FDW, raw COPY, fixed chunk, and adaptive chunk experiment](evidence/local-adaptive-copy/comparison.svg)
 
-Across three new synthetic local trials, fixed 250,000-key chunks reached **303,968 rows/s**—99%
-of raw COPY's **306,675 rows/s**—while application p99 fell to **11.94 ms**, versus **13.47 ms**
-for raw COPY and **13.23 ms** for FDW. Adaptive chunks reduced p99 further to **10.98 ms**, but
-throughput fell to **217,144 rows/s**, only 71% of raw COPY, so the predeclared 80% retention gate
-failed. All transfers passed count, range, and content checksums.
+The first adaptive implementation overreacted to repeated identical pressure: it fell to
+25,000-key chunks, retained only 71% of raw COPY throughput, and failed the predeclared 80% gate.
+After adding pressure hysteresis, the unchanged three-repeat gate passed. Adaptive COPY reached
+**308,960 rows/s**—89% of raw COPY's **346,347 rows/s**—while application p99 was **10.63 ms**,
+versus **12.26 ms** for FDW. Fixed chunks reached **333,823 rows/s** at **11.28 ms** p99. Every
+transfer passed count, range, and content checksums.
 
-The practical result is that fixed resumable chunks are the strongest current mode. The adaptive
-controller protected latency but over-throttled to its 25,000-row minimum under the deterministic
-pressure proxy; it needs hysteresis or a learned minimum before becoming the default. See the
-[method, exact ranges, and limitations](evidence/local-adaptive-copy/).
+Adaptive chunking is now the strongest measured latency/throughput trade-off in this fixture, but
+it remains experimental and restricted to immutable-source snapshots. See the transparent
+[before/after method, exact ranges, and limitations](evidence/local-adaptive-copy/).
 
 This repository is an MVP. It implements:
 

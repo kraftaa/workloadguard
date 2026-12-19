@@ -1,6 +1,6 @@
 {
   "experiment": "postgres_fdw versus raw, fixed-chunk, and adaptive-chunk binary COPY",
-  "generated_at": "2026-12-19T11:47:53Z",
+  "final_run_generated_at": "2026-12-19T14:27:22Z",
   "environment": {
     "postgres_major": 17,
     "source_container_cpus": 1.5,
@@ -19,39 +19,49 @@
     "checks": {
       "correctness": true,
       "raw_copy_throughput": true,
-      "adaptive_throughput": false,
+      "adaptive_throughput": true,
       "adaptive_application_p99": true
     },
-    "passed": false
+    "passed": true
+  },
+  "previous_failed_iteration": {
+    "generated_at": "2026-12-19T11:47:53Z",
+    "adaptive_rows_per_second_median": 217144.1089,
+    "adaptive_application_p99_ms_median": 10.978,
+    "adaptive_throughput_ratio_vs_raw_copy": 0.708,
+    "adaptive_chunk_counts": [105, 103, 102],
+    "failure": "adaptive throughput below the predeclared 80% retention threshold"
   },
   "strategies": {
     "traffic_only": {
-      "application_p99_ms": { "median": 10.62371, "min": 8.97232, "max": 11.27048 }
+      "application_p99_ms": { "median": 9.00572, "min": 8.66105, "max": 17.94616 }
     },
     "postgres_fdw": {
-      "analytical_rows_per_second": { "median": 173549.9786, "min": 167514.8685, "max": 207042.9823 },
-      "application_p99_ms": { "median": 13.2274, "min": 11.93824, "max": 14.691 },
+      "analytical_rows_per_second": { "median": 209151.5747, "min": 171047.2399, "max": 215516.9059 },
+      "application_p99_ms": { "median": 12.25746, "min": 10.70516, "max": 15.05362 },
       "all_correct": true
     },
     "binary_copy": {
-      "analytical_rows_per_second": { "median": 306674.6224, "min": 282672.0047, "max": 365577.0237 },
-      "application_p99_ms": { "median": 13.46827, "min": 9.95419, "max": 14.91718 },
+      "analytical_rows_per_second": { "median": 346347.2528, "min": 292406.8318, "max": 381752.0991 },
+      "application_p99_ms": { "median": 11.919, "min": 11.55866, "max": 12.68 },
       "all_correct": true
     },
     "fixed_chunk_copy": {
-      "analytical_rows_per_second": { "median": 303968.2292, "min": 287579.6747, "max": 323297.273 },
-      "application_p99_ms": { "median": 11.94369, "min": 9.868, "max": 12.68712 },
+      "analytical_rows_per_second": { "median": 333822.6014, "min": 312669.6966, "max": 334977.8248 },
+      "application_p99_ms": { "median": 11.28292, "min": 10.85663, "max": 12.49321 },
       "chunk_rows": 250000,
       "all_correct": true
     },
     "adaptive_chunk_copy": {
-      "analytical_rows_per_second": { "median": 217144.1089, "min": 202459.5591, "max": 252258.9244 },
-      "application_p99_ms": { "median": 10.978, "min": 8.64754, "max": 13.24788 },
+      "analytical_rows_per_second": { "median": 308959.6894, "min": 273623.9092, "max": 330935.2387 },
+      "application_p99_ms": { "median": 10.63433, "min": 10.34262, "max": 11.71087 },
       "initial_chunk_rows": 250000,
+      "sustained_pressure_chunk_rows": 125000,
+      "pressure_clear_samples": 3,
       "minimum_chunk_rows": 25000,
       "maximum_chunk_rows": 1000000,
       "target_chunk_seconds": 2.0,
-      "chunk_counts": [105, 103, 102],
+      "chunk_counts": [23, 23, 23],
       "all_correct": true
     }
   }

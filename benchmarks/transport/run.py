@@ -44,7 +44,7 @@ def command(
         text=True,
         check=check,
         stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.STDOUT if capture else None,
+        stderr=subprocess.PIPE if capture else None,
     )
 
 

@@ -14,6 +14,11 @@ content checksum, and reports application p95/p99 plus analytical rows per secon
 case uses active sessions as a deterministic CPU-pressure proxy. This is not a production CPU
 measurement or proof of a production improvement.
 
+Adaptive chunk sizing uses pressure hysteresis: it shrinks once when pressure begins, holds that
+size while the same signal persists, and requires three consecutive clear samples before another
+pressure transition can resize it. This prevents repeated identical samples from collapsing the
+range size and dominating the run with transaction/checkpoint overhead.
+
 ```bash
 python3 benchmarks/transport/run.py --repeat 3 --duration 60 --clients 8
 ```

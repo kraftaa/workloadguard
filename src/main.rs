@@ -157,6 +157,7 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_target(false)
         .compact()
+        .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
     let config_path = cli.config.clone();
