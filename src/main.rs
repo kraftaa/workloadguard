@@ -142,6 +142,36 @@ enum MirrorCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Snapshot every supported table in one schema with durable per-table resume state.
+    SchemaSnapshot {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "public")]
+        source_schema: String,
+        #[arg(long)]
+        target_schema: Option<String>,
+        #[arg(long)]
+        replace_existing: bool,
+        #[arg(long)]
+        adaptive: bool,
+        #[arg(long, default_value_t = 250_000)]
+        chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 25_000)]
+        min_chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 1_000_000)]
+        max_chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 2.0)]
+        target_chunk_seconds: f64,
+        #[arg(long, required = true)]
+        immutable_source: bool,
+        /// Reuse this parent id to skip completed tables and resume active ranges.
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Experimentally stream one pre-created table through PostgreSQL binary COPY.
     Copy {
         #[arg(long)]
@@ -237,6 +267,39 @@ async fn main() -> Result<()> {
                     source_table,
                     target_schema,
                     target_table,
+                    replace_existing,
+                    adaptive,
+                    chunk_rows,
+                    min_chunk_rows,
+                    max_chunk_rows,
+                    target_chunk_seconds,
+                    immutable_source,
+                    run_id,
+                    json,
+                )
+                .await?;
+            }
+            MirrorCommand::SchemaSnapshot {
+                source,
+                target,
+                source_schema,
+                target_schema,
+                replace_existing,
+                adaptive,
+                chunk_rows,
+                min_chunk_rows,
+                max_chunk_rows,
+                target_chunk_seconds,
+                immutable_source,
+                run_id,
+                json,
+            } => {
+                snapshot_schema(
+                    &config_path,
+                    source,
+                    target,
+                    source_schema,
+                    target_schema,
                     replace_existing,
                     adaptive,
                     chunk_rows,
@@ -603,6 +666,285 @@ async fn snapshot_table(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn snapshot_schema(
+    config_path: &Path,
+    source: String,
+    target: String,
+    source_schema: String,
+    target_schema: Option<String>,
+    replace_existing: bool,
+    adaptive: bool,
+    chunk_rows: u64,
+    min_chunk_rows: u64,
+    max_chunk_rows: u64,
+    target_chunk_seconds: f64,
+    immutable_source: bool,
+    run_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let target_schema = target_schema.unwrap_or_else(|| source_schema.clone());
+    if source == target && source_schema == target_schema {
+        bail!("source and target resolve to the same connection and schema");
+    }
+    if chunk_rows == 0
+        || (adaptive
+            && (min_chunk_rows == 0
+                || min_chunk_rows > chunk_rows
+                || chunk_rows > max_chunk_rows
+                || !target_chunk_seconds.is_finite()
+                || target_chunk_seconds <= 0.0))
+    {
+        bail!("schema snapshot chunk settings are invalid");
+    }
+    if run_id.as_ref().is_some_and(|value| value.trim().is_empty()) {
+        bail!("--run-id cannot be empty");
+    }
+    let adaptive_config = if adaptive {
+        let config = Config::load(config_path)?;
+        if config.source.connection != source || config.destination.connection != target {
+            bail!(
+                "adaptive schema snapshot requires --source/--target to match the configured source and destination"
+            );
+        }
+        Some(config)
+    } else {
+        None
+    };
+
+    let plan_options = PlanOptions::new(
+        source.clone(),
+        target.clone(),
+        vec![source_schema.clone()],
+        64,
+    )?;
+    let plan = mirror::build_plan(&plan_options).await?;
+    if plan.is_empty() {
+        bail!("no source tables were discovered in schema {source_schema}");
+    }
+    for entry in &plan {
+        if adaptive && entry.chunk_key.is_none() && entry.size_bytes > 64 * 1024 * 1024 {
+            bail!(
+                "large table {}.{} has no integer primary key; adaptive schema snapshot refuses an unthrottled full-table stream",
+                entry.schema,
+                entry.table
+            );
+        }
+        mirror::preflight_snapshot_source(&mirror::SnapshotTargetOptions {
+            source: source.clone(),
+            target: target.clone(),
+            source_schema: source_schema.clone(),
+            source_table: entry.table.clone(),
+            target_schema: target_schema.clone(),
+            target_table: entry.table.clone(),
+        })
+        .await
+        .with_context(|| format!("preflight table {}.{}", entry.schema, entry.table))?;
+    }
+
+    let manifest = serde_json::json!({
+        "source_schema": source_schema,
+        "target_schema": target_schema,
+        "replace_existing": replace_existing,
+        "adaptive": adaptive,
+        "chunk_rows": chunk_rows,
+        "min_chunk_rows": min_chunk_rows,
+        "max_chunk_rows": max_chunk_rows,
+        "target_chunk_seconds": target_chunk_seconds,
+        "tables": plan.iter().map(|entry| serde_json::json!({
+            "table": entry.table,
+            "primary_key": entry.primary_key,
+            "chunk_key": entry.chunk_key,
+        })).collect::<Vec<_>>(),
+    });
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&manifest)?);
+    let manifest_hash = format!("{:x}", digest.finalize());
+    let run_id = run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    eprintln!("schema snapshot run id: {run_id}");
+    let state = mirror::SchemaSnapshotState::prepare(
+        &source,
+        &target,
+        &run_id,
+        &source_schema,
+        &target_schema,
+        &manifest_hash,
+    )
+    .await?;
+    let completed = state.completed_tables().await?;
+    let mut results = Vec::with_capacity(plan.len());
+    let mut total_rows = 0_u64;
+    for entry in plan {
+        if completed.contains(&entry.table) {
+            results.push(serde_json::json!({
+                "table": entry.table,
+                "status": "skipped_completed",
+            }));
+            continue;
+        }
+        let mode = if entry.chunk_key.is_some() {
+            if adaptive {
+                "adaptive_chunked_copy"
+            } else {
+                "fixed_chunked_copy"
+            }
+        } else {
+            "streaming_copy"
+        };
+        state.start_table(&entry.table, &entry.table, mode).await?;
+        let table_name = entry.table.clone();
+        let child_run_id = format!("{run_id}:{source_schema}:{table_name}");
+        let execution = execute_schema_snapshot_table(
+            entry,
+            &source,
+            &target,
+            &source_schema,
+            &target_schema,
+            replace_existing,
+            adaptive,
+            adaptive_config.as_ref(),
+            chunk_rows,
+            min_chunk_rows,
+            max_chunk_rows,
+            target_chunk_seconds,
+            immutable_source,
+            &run_id,
+            child_run_id,
+        )
+        .await;
+        match execution {
+            Ok((result, rows, completion_checkpointed)) => {
+                if !completion_checkpointed {
+                    state.complete_table(&table_name, rows).await?;
+                }
+                total_rows = total_rows.saturating_add(rows);
+                results.push(result);
+            }
+            Err(error) => {
+                state.fail_table(&table_name).await?;
+                return Err(error).with_context(|| format!("snapshot table {table_name}"));
+            }
+        }
+    }
+    state.complete_run().await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "run_id": run_id,
+                "source_schema": source_schema,
+                "target_schema": target_schema,
+                "status": "completed",
+                "rows_copied_this_invocation": total_rows,
+                "tables": results,
+            }))?
+        );
+    } else {
+        println!(
+            "schema snapshot {run_id} completed: {} tables, {total_rows} rows copied this invocation",
+            results.len()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_schema_snapshot_table(
+    mut entry: mirror::PlanEntry,
+    source: &str,
+    target: &str,
+    source_schema: &str,
+    target_schema: &str,
+    replace_existing: bool,
+    adaptive: bool,
+    adaptive_config: Option<&Config>,
+    chunk_rows: u64,
+    min_chunk_rows: u64,
+    max_chunk_rows: u64,
+    target_chunk_seconds: f64,
+    immutable_source: bool,
+    schema_run_id: &str,
+    child_run_id: String,
+) -> Result<(serde_json::Value, u64, bool)> {
+    let preparation = mirror::prepare_snapshot_target(&mirror::SnapshotTargetOptions {
+        source: source.into(),
+        target: target.into(),
+        source_schema: source_schema.into(),
+        source_table: entry.table.clone(),
+        target_schema: target_schema.into(),
+        target_table: entry.table.clone(),
+    })
+    .await?;
+    entry.target_exists = !preparation.target_created;
+    let copy = CopyOptions {
+        source: source.into(),
+        target: target.into(),
+        source_schema: source_schema.into(),
+        source_table: entry.table.clone(),
+        target_schema: target_schema.into(),
+        target_table: entry.table.clone(),
+        truncate_target: replace_existing,
+        append: false,
+    };
+    if let Some(chunk_key) = entry.chunk_key.clone() {
+        let mut chunked = ChunkedCopyOptions {
+            copy,
+            run_id: child_run_id,
+            chunk_key,
+            initial_chunk_rows: chunk_rows,
+            min_chunk_rows: if adaptive { min_chunk_rows } else { chunk_rows },
+            max_chunk_rows: if adaptive { max_chunk_rows } else { chunk_rows },
+            target_chunk_seconds,
+            immutable_source,
+            metrics_interval_seconds: 1,
+        };
+        let result = if let Some(config) = adaptive_config {
+            let collector = PostgresCollector::connect(config.source.clone()).await?;
+            let mut controller =
+                Controller::new(config.protection.clone(), config.execution.clone());
+            chunked.metrics_interval_seconds = config.execution.metrics_interval_seconds;
+            transport::copy_table_chunked(&chunked, Some(&collector), Some(&mut controller))
+                .await
+                .map_err(snapshot_copy_error)?
+        } else {
+            transport::copy_table_chunked(&chunked, None, None)
+                .await
+                .map_err(snapshot_copy_error)?
+        };
+        let rows = result.rows_copied;
+        Ok((
+            serde_json::json!({
+                "table": entry.table,
+                "status": "completed",
+                "plan": entry,
+                "target": preparation,
+                "mode": if adaptive { "adaptive_chunked_copy" } else { "fixed_chunked_copy" },
+                "copy": result,
+            }),
+            rows,
+            false,
+        ))
+    } else {
+        let result =
+            transport::copy_table_with_schema_checkpoint(&copy, schema_run_id, &entry.table)
+                .await
+                .map_err(snapshot_copy_error)?;
+        let rows = result.rows_copied;
+        Ok((
+            serde_json::json!({
+                "table": entry.table,
+                "status": "completed",
+                "plan": entry,
+                "target": preparation,
+                "mode": "streaming_copy",
+                "copy": result,
+            }),
+            rows,
+            true,
+        ))
+    }
 }
 
 fn snapshot_copy_error(error: anyhow::Error) -> anyhow::Error {

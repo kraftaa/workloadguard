@@ -349,41 +349,8 @@ pub async fn prepare_snapshot_target(options: &SnapshotTargetOptions) -> Result<
     .context("connect to source and target PostgreSQL databases")?;
     verify_snapshot_compatibility(&source, &target).await?;
 
-    let columns = sqlx::query_as::<_, SnapshotColumn>(SNAPSHOT_COLUMNS_SQL)
-        .bind(&options.source_schema)
-        .bind(&options.source_table)
-        .fetch_all(&source)
-        .await
-        .context("inspect source columns for snapshot target")?;
-    if columns.is_empty() {
-        bail!(
-            "source table {}.{} does not exist or has no columns",
-            options.source_schema,
-            options.source_table
-        );
-    }
-    if let Some(column) = columns.iter().find(|column| !column.generated.is_empty()) {
-        bail!(
-            "automatic target creation does not support generated column {}",
-            column.name
-        );
-    }
-    if let Some(column) = columns
-        .iter()
-        .find(|column| column.type_schema != "pg_catalog")
-    {
-        bail!(
-            "automatic target creation supports built-in PostgreSQL types only; column {} uses {}",
-            column.name,
-            column.data_type
-        );
-    }
-    let primary_key: Vec<String> = sqlx::query_scalar(SNAPSHOT_PRIMARY_KEY_SQL)
-        .bind(&options.source_schema)
-        .bind(&options.source_table)
-        .fetch_one(&source)
-        .await
-        .context("inspect source primary key")?;
+    let (columns, primary_key) =
+        snapshot_source_definition(&source, &options.source_schema, &options.source_table).await?;
 
     let target_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p'))",
@@ -398,6 +365,14 @@ pub async fn prepare_snapshot_target(options: &SnapshotTargetOptions) -> Result<
         quote_ident(&options.target_table)
     );
     if target_exists {
+        verify_existing_snapshot_target(
+            &target,
+            &columns,
+            &primary_key,
+            &options.target_schema,
+            &options.target_table,
+        )
+        .await?;
         return Ok(TargetPreparation {
             target_created: false,
             target: target_name,
@@ -451,6 +426,101 @@ pub async fn prepare_snapshot_target(options: &SnapshotTargetOptions) -> Result<
     })
 }
 
+pub async fn preflight_snapshot_source(options: &SnapshotTargetOptions) -> Result<()> {
+    let (source, target) = tokio::try_join!(
+        PgPool::connect(&options.source),
+        PgPool::connect(&options.target)
+    )
+    .context("connect to source and target PostgreSQL databases")?;
+    verify_snapshot_compatibility(&source, &target).await?;
+    let (columns, primary_key) =
+        snapshot_source_definition(&source, &options.source_schema, &options.source_table).await?;
+    let target_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p'))",
+    )
+    .bind(&options.target_schema)
+    .bind(&options.target_table)
+    .fetch_one(&target)
+    .await?;
+    if target_exists {
+        verify_existing_snapshot_target(
+            &target,
+            &columns,
+            &primary_key,
+            &options.target_schema,
+            &options.target_table,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn verify_existing_snapshot_target(
+    target: &PgPool,
+    source_columns: &[SnapshotColumn],
+    source_primary_key: &[String],
+    target_schema: &str,
+    target_table: &str,
+) -> Result<()> {
+    let (target_columns, target_primary_key) =
+        snapshot_source_definition(target, target_schema, target_table).await?;
+    let compatible = source_columns.len() == target_columns.len()
+        && source_columns
+            .iter()
+            .zip(&target_columns)
+            .all(|(source, target)| {
+                source.name == target.name
+                    && source.data_type == target.data_type
+                    && source.not_null == target.not_null
+            })
+        && source_primary_key == target_primary_key;
+    if !compatible {
+        bail!(
+            "existing target {target_schema}.{target_table} columns, nullability, or primary key do not match the source"
+        );
+    }
+    Ok(())
+}
+
+async fn snapshot_source_definition(
+    source: &PgPool,
+    source_schema: &str,
+    source_table: &str,
+) -> Result<(Vec<SnapshotColumn>, Vec<String>)> {
+    let columns = sqlx::query_as::<_, SnapshotColumn>(SNAPSHOT_COLUMNS_SQL)
+        .bind(source_schema)
+        .bind(source_table)
+        .fetch_all(source)
+        .await
+        .context("inspect source columns for snapshot target")?;
+    if columns.is_empty() {
+        bail!("source table {source_schema}.{source_table} does not exist or has no columns");
+    }
+    if let Some(column) = columns.iter().find(|column| !column.generated.is_empty()) {
+        bail!(
+            "automatic target creation does not support generated column {}",
+            column.name
+        );
+    }
+    if let Some(column) = columns
+        .iter()
+        .find(|column| column.type_schema != "pg_catalog")
+    {
+        bail!(
+            "automatic target creation supports built-in PostgreSQL types only; column {} uses {}",
+            column.name,
+            column.data_type
+        );
+    }
+    let primary_key: Vec<String> = sqlx::query_scalar(SNAPSHOT_PRIMARY_KEY_SQL)
+        .bind(source_schema)
+        .bind(source_table)
+        .fetch_one(source)
+        .await
+        .context("inspect source primary key")?;
+    Ok((columns, primary_key))
+}
+
 async fn verify_snapshot_compatibility(source: &PgPool, target: &PgPool) -> Result<()> {
     let (source_version, target_version): (i32, i32) = tokio::try_join!(
         sqlx::query_scalar("SELECT current_setting('server_version_num')::int").fetch_one(source),
@@ -467,6 +537,137 @@ async fn verify_snapshot_compatibility(source: &PgPool, target: &PgPool) -> Resu
         bail!("automatic binary snapshot requires matching server encodings");
     }
     Ok(())
+}
+
+pub struct SchemaSnapshotState {
+    pool: PgPool,
+    run_id: String,
+}
+
+impl SchemaSnapshotState {
+    pub async fn prepare(
+        source_connection: &str,
+        target_connection: &str,
+        run_id: &str,
+        source_schema: &str,
+        target_schema: &str,
+        manifest_hash: &str,
+    ) -> Result<Self> {
+        let (source, target) = tokio::try_join!(
+            PgPool::connect(source_connection),
+            PgPool::connect(target_connection)
+        )
+        .context("connect to source and target for schema snapshot state")?;
+        let source_identity: String =
+            sqlx::query_scalar("SELECT system_identifier::text FROM pg_control_system()")
+                .fetch_one(&source)
+                .await
+                .context("read source system identity for schema snapshot")?;
+        sqlx::query("CREATE SCHEMA IF NOT EXISTS workloadguard")
+            .execute(&target)
+            .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.snapshot_runs (run_id text PRIMARY KEY, source_identity text NOT NULL, source_schema text NOT NULL, target_schema text NOT NULL, manifest_hash text NOT NULL, status text NOT NULL CHECK (status IN ('running','completed')), created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz)")
+            .execute(&target)
+            .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.snapshot_tables (run_id text NOT NULL REFERENCES workloadguard.snapshot_runs(run_id), source_table text NOT NULL, target_table text NOT NULL, mode text NOT NULL, status text NOT NULL CHECK (status IN ('running','failed','completed')), rows_copied bigint, started_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz, PRIMARY KEY (run_id, source_table))")
+            .execute(&target)
+            .await?;
+
+        let existing: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT source_identity, source_schema, target_schema, manifest_hash FROM workloadguard.snapshot_runs WHERE run_id = $1",
+        )
+        .bind(run_id)
+        .fetch_optional(&target)
+        .await?;
+        if let Some((identity, existing_source, existing_target, existing_manifest)) = existing {
+            if identity != source_identity
+                || existing_source != source_schema
+                || existing_target != target_schema
+                || existing_manifest != manifest_hash
+            {
+                bail!("schema snapshot run id exists with a different source or table manifest");
+            }
+        } else {
+            sqlx::query("INSERT INTO workloadguard.snapshot_runs (run_id, source_identity, source_schema, target_schema, manifest_hash, status) VALUES ($1,$2,$3,$4,$5,'running')")
+                .bind(run_id)
+                .bind(source_identity)
+                .bind(source_schema)
+                .bind(target_schema)
+                .bind(manifest_hash)
+                .execute(&target)
+                .await?;
+        }
+        Ok(Self {
+            pool: target,
+            run_id: run_id.into(),
+        })
+    }
+
+    pub async fn completed_tables(&self) -> Result<HashSet<String>> {
+        Ok(sqlx::query_scalar::<_, String>(
+            "SELECT source_table FROM workloadguard.snapshot_tables WHERE run_id = $1 AND status = 'completed'",
+        )
+        .bind(&self.run_id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect())
+    }
+
+    pub async fn start_table(
+        &self,
+        source_table: &str,
+        target_table: &str,
+        mode: &str,
+    ) -> Result<()> {
+        sqlx::query("INSERT INTO workloadguard.snapshot_tables (run_id, source_table, target_table, mode, status) VALUES ($1,$2,$3,$4,'running') ON CONFLICT (run_id, source_table) DO UPDATE SET target_table = EXCLUDED.target_table, mode = EXCLUDED.mode, status = 'running', rows_copied = NULL, started_at = now(), completed_at = NULL WHERE workloadguard.snapshot_tables.status <> 'completed'")
+            .bind(&self.run_id)
+            .bind(source_table)
+            .bind(target_table)
+            .bind(mode)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn complete_table(&self, source_table: &str, rows_copied: u64) -> Result<()> {
+        let updated = sqlx::query("UPDATE workloadguard.snapshot_tables SET status = 'completed', rows_copied = $3, completed_at = now() WHERE run_id = $1 AND source_table = $2 AND status = 'running'")
+            .bind(&self.run_id)
+            .bind(source_table)
+            .bind(i64::try_from(rows_copied).context("snapshot row count exceeds i64")?)
+            .execute(&self.pool)
+            .await?;
+        if updated.rows_affected() != 1 {
+            bail!("schema snapshot table state was not running for {source_table}");
+        }
+        Ok(())
+    }
+
+    pub async fn fail_table(&self, source_table: &str) -> Result<()> {
+        sqlx::query("UPDATE workloadguard.snapshot_tables SET status = 'failed' WHERE run_id = $1 AND source_table = $2 AND status = 'running'")
+            .bind(&self.run_id)
+            .bind(source_table)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn complete_run(&self) -> Result<()> {
+        let incomplete: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM workloadguard.snapshot_tables WHERE run_id = $1 AND status <> 'completed'",
+        )
+        .bind(&self.run_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if incomplete != 0 {
+            bail!("schema snapshot still has {incomplete} incomplete table(s)");
+        }
+        sqlx::query("UPDATE workloadguard.snapshot_runs SET status = 'completed', completed_at = now() WHERE run_id = $1")
+            .bind(&self.run_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 fn quote_ident(identifier: &str) -> String {

@@ -30,8 +30,9 @@ promising a complete replication system:
    controller failed the throughput gate, then pressure hysteresis passed the unchanged gate with
    89% of raw COPY throughput and application p99 13% below FDW)*
 4. **One-shot mirror:** generate minimal target DDL and execute a resumable immutable-source
-   snapshot using the planner and gated adaptive COPY path. *(first one-table slice done; custom
-   types, generated columns, and production schema fidelity remain explicit limitations)*
+   snapshot using the planner and gated adaptive COPY path. *(one-table and sequential schema-wide
+   slices done, with durable per-table resume; custom types, generated columns, cross-table source
+   consistency, and production schema fidelity remain explicit limitations)*
 5. **Indexed incremental mode:** primary-key upserts using an explicitly approved watermark,
    with separate delete reconciliation.
 6. **CDC integration:** consume an existing logical-decoding setup before attempting to create

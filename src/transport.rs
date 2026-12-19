@@ -86,6 +86,21 @@ struct Column {
 }
 
 pub async fn copy_table(options: &CopyOptions) -> Result<CopyResult> {
+    copy_table_inner(options, None).await
+}
+
+pub async fn copy_table_with_schema_checkpoint(
+    options: &CopyOptions,
+    schema_run_id: &str,
+    source_table: &str,
+) -> Result<CopyResult> {
+    copy_table_inner(options, Some((schema_run_id, source_table))).await
+}
+
+async fn copy_table_inner(
+    options: &CopyOptions,
+    schema_checkpoint: Option<(&str, &str)>,
+) -> Result<CopyResult> {
     validate_options(options)?;
     let mut source = PgConnection::connect(&options.source)
         .await
@@ -205,6 +220,25 @@ pub async fn copy_table(options: &CopyOptions) -> Result<CopyResult> {
             return Err(error).context("finish binary COPY into target");
         }
     };
+    if let Some((run_id, source_table)) = schema_checkpoint {
+        let updated = sqlx::query("UPDATE workloadguard.snapshot_tables SET status = 'completed', rows_copied = $3, completed_at = now() WHERE run_id = $1 AND source_table = $2 AND status = 'running'")
+            .bind(run_id)
+            .bind(source_table)
+            .bind(i64::try_from(rows_copied).context("snapshot row count exceeds i64")?)
+            .execute(&mut target)
+            .await;
+        match updated {
+            Ok(result) if result.rows_affected() == 1 => {}
+            Ok(_) => {
+                rollback(&mut source, &mut target).await;
+                bail!("schema snapshot table state was not running for {source_table}");
+            }
+            Err(error) => {
+                rollback(&mut source, &mut target).await;
+                return Err(error).context("checkpoint streaming schema snapshot");
+            }
+        }
+    }
     if let Err(error) = sqlx::query("COMMIT").execute(&mut target).await {
         let _ = sqlx::query("ROLLBACK").execute(&mut source).await;
         return Err(error).context("commit target COPY");

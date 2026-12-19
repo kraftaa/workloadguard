@@ -54,6 +54,27 @@ columns, nullability, and the primary key. It does not recreate defaults, identi
 secondary indexes, foreign keys, checks, triggers, grants, partitioning, generated columns, or
 extension/custom types. Create and review the target yourself when those are required.
 
+To snapshot every supported table in a schema sequentially:
+
+```bash
+workloadguard --config config.yaml mirror schema-snapshot \
+  --source "$READER_DSN" \
+  --target "$ANALYTICS_DSN" \
+  --source-schema public \
+  --target-schema analytics \
+  --adaptive \
+  --immutable-source \
+  --run-id public-snapshot-1
+```
+
+The parent run records a manifest and durable state for each table. Retrying the same ID skips
+completed tables and resumes the active table's range checkpoints. Streaming COPY completion for
+small tables commits atomically with that table state. Tables run sequentially; the schema is not
+one cross-table source snapshot or one atomic destination transaction. Under `--adaptive`, a small
+table without an integer key uses one transaction, while a large unchunkable table is refused
+rather than copied without pressure-control boundaries. The source role must be allowed to call
+`pg_control_system()` so retries can verify that they still point at the same PostgreSQL cluster.
+
 For a pre-created target or lower-level transport experiments, `mirror copy` remains available:
 
 ```bash
@@ -306,6 +327,7 @@ workloadguard resume --run-id UUID
 workloadguard report --run-id UUID
 workloadguard mirror plan --source DSN --target DSN [--schema public] [--json]
 workloadguard mirror snapshot --source DSN --target DSN --source-table TABLE --immutable-source
+workloadguard mirror schema-snapshot --source DSN --target DSN --immutable-source
 workloadguard mirror copy --source DSN --target DSN --source-table TABLE [--truncate-target]
 ```
 
@@ -321,6 +343,9 @@ target schema/table. The source monitoring credential needs access to `pg_stat_a
 only the visibility your operating policy permits. Reports omit DSNs and SQL text.
 
 For a real PostgreSQL smoke test, see [`benchmarks/README.md`](benchmarks/README.md). The included fixture verifies correctness and recovery plumbing; it is not yet a four-strategy performance comparison and must not be used to claim latency or cost improvements.
+
+The repeatable schema failure/resume test is in
+[`benchmarks/schema-snapshot/`](benchmarks/schema-snapshot/).
 
 The first v0.3 source-protection experiment is documented in
 [`benchmarks/proof/README.md`](benchmarks/proof/README.md). It runs separate source and
