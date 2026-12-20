@@ -2,6 +2,8 @@
 
 WorkloadGuard is an adaptive, deadline-aware admission controller and extraction runner for analytical SQL executed against PostgreSQL. It protects the source by deciding **when** approved work can begin; PostgreSQL and `postgres_fdw` remain in the data path.
 
+See the [changelog](CHANGELOG.md) for release highlights and compatibility notes.
+
 ## What the experiment found
 
 ![Repeated local benchmark comparing application p99 and analytical throughput](evidence/local-v0.3/comparison.svg)

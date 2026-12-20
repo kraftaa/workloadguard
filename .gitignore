@@ -1,4 +1,5 @@
 /target/
+.DS_Store
 /.workloadguard/
 **/.runs/
 /benchmarks/proof/results/
