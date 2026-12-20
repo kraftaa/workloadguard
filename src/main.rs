@@ -84,7 +84,7 @@ enum Command {
     /// Inspect PostgreSQL catalogs and propose a conservative synchronization plan.
     Mirror {
         #[command(subcommand)]
-        command: MirrorCommand,
+        command: Box<MirrorCommand>,
     },
 }
 
@@ -195,6 +195,17 @@ enum MirrorCommand {
         /// Re-read this many seconds before the durable cursor to cover late commits.
         #[arg(long, default_value_t = 300)]
         lookback_seconds: i64,
+        /// Adapt future chunk sizes using protection settings from --config.
+        #[arg(long)]
+        adaptive: bool,
+        #[arg(long, default_value_t = 50_000)]
+        chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 5_000)]
+        min_chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 500_000)]
+        max_chunk_rows: u64,
+        #[arg(long, requires = "adaptive", default_value_t = 2.0)]
+        target_chunk_seconds: f64,
         /// Compare the complete source primary-key set and delete missing target rows.
         #[arg(long)]
         reconcile_deletes: bool,
@@ -262,7 +273,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config_path = cli.config.clone();
     if let Command::Mirror { command } = cli.command {
-        match command {
+        match *command {
             MirrorCommand::Plan {
                 source,
                 target,
@@ -354,11 +365,17 @@ async fn main() -> Result<()> {
                 watermark_column,
                 initial_watermark,
                 lookback_seconds,
+                adaptive,
+                chunk_rows,
+                min_chunk_rows,
+                max_chunk_rows,
+                target_chunk_seconds,
                 reconcile_deletes,
                 run_id,
                 json,
             } => {
                 sync_table(
+                    &config_path,
                     source,
                     target,
                     source_schema,
@@ -368,6 +385,11 @@ async fn main() -> Result<()> {
                     watermark_column,
                     initial_watermark,
                     lookback_seconds,
+                    adaptive,
+                    chunk_rows,
+                    min_chunk_rows,
+                    max_chunk_rows,
+                    target_chunk_seconds,
                     reconcile_deletes,
                     run_id,
                     json,
@@ -732,6 +754,7 @@ async fn snapshot_table(
 
 #[allow(clippy::too_many_arguments)]
 async fn sync_table(
+    config_path: &Path,
     source: String,
     target: String,
     source_schema: String,
@@ -741,6 +764,11 @@ async fn sync_table(
     watermark_column: String,
     initial_watermark: String,
     lookback_seconds: i64,
+    adaptive: bool,
+    chunk_rows: u64,
+    min_chunk_rows: u64,
+    max_chunk_rows: u64,
+    target_chunk_seconds: f64,
     reconcile_deletes: bool,
     run_id: Option<String>,
     json: bool,
@@ -765,8 +793,24 @@ async fn sync_table(
         lookback_seconds,
         reconcile_deletes,
         run_id,
+        initial_chunk_rows: chunk_rows,
+        min_chunk_rows: if adaptive { min_chunk_rows } else { chunk_rows },
+        max_chunk_rows: if adaptive { max_chunk_rows } else { chunk_rows },
+        target_chunk_seconds,
+        metrics_interval_seconds: 1,
     };
     incremental_sync::preflight_source(&options).await?;
+    let adaptive_config = if adaptive {
+        let config = Config::load(config_path)?;
+        if config.source.connection != source || config.destination.connection != target {
+            bail!(
+                "adaptive incremental sync requires --source/--target to match the configured source and destination"
+            );
+        }
+        Some(config)
+    } else {
+        None
+    };
 
     let preparation = mirror::prepare_snapshot_target(&mirror::SnapshotTargetOptions {
         source: source.clone(),
@@ -777,7 +821,15 @@ async fn sync_table(
         target_table: target_table.clone(),
     })
     .await?;
-    let result = incremental_sync::run(&options).await?;
+    let result = if let Some(config) = adaptive_config {
+        let collector = PostgresCollector::connect(config.source.clone()).await?;
+        let mut controller = Controller::new(config.protection, config.execution.clone());
+        let mut options = options;
+        options.metrics_interval_seconds = config.execution.metrics_interval_seconds;
+        incremental_sync::run_chunked(&options, Some(&collector), Some(&mut controller)).await?
+    } else {
+        incremental_sync::run_chunked(&options, None, None).await?
+    };
 
     if json {
         println!(

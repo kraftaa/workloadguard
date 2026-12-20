@@ -81,28 +81,37 @@ For a table with a reliable indexed `timestamptz` change column, run an incremen
 explicit delete reconciliation:
 
 ```bash
-workloadguard mirror sync \
+workloadguard --config config.yaml mirror sync \
   --source "$READER_DSN" \
   --target "$ANALYTICS_DSN" \
   --source-schema public \
   --source-table events \
   --target-schema analytics \
   --watermark-column updated_at \
+  --chunk-rows 50000 \
+  --adaptive \
   --reconcile-deletes \
   --run-id events-sync-001
 ```
 
 The watermark must be `NOT NULL`, lead a non-partial btree or BRIN index, and be maintained on
-every insert and update. WorkloadGuard copies the selected rows into a temporary destination table,
-then commits the primary-key upsert, optional deletes, durable cursor, and completed run record in
-one target transaction. Retrying a failed run repeats the same safe operation; retrying a completed
-run ID returns its recorded result.
+every insert and update. WorkloadGuard fixes an upper watermark for the run, selects approximate
+row-count chunks, and gives each chunk its own source snapshot and target transaction. The binary
+COPY staging table, primary-key upsert, cursor advance, and chunk checkpoint commit together.
+Retrying a failed run resumes after its last committed chunk; retrying a completed run ID returns
+its recorded result. With `--adaptive`, future chunk targets grow or shrink from the configured
+source-pressure decision and observed chunk duration.
+
+Rows sharing one watermark stay in the same chunk so the timestamp cursor cannot split a tie;
+therefore a heavily duplicated timestamp can exceed `--chunk-rows`. A different unfinished run for
+the same target is rejected until its original run ID is resumed.
 
 The default five-minute lookback deliberately re-reads recent rows to cover ordinary late commits.
 It cannot protect against timestamps backdated beyond that window; choose a larger window when the
-source can commit older values. `--reconcile-deletes` streams the complete source primary-key set
-from the same repeatable-read snapshot, so it is exact for that snapshot but can be expensive on a
-large table. Omit the flag on frequent runs and schedule reconciliation separately when appropriate.
+source can commit older values. After every upsert chunk is checkpointed, `--reconcile-deletes`
+streams the complete primary-key set from a final repeatable-read source snapshot and commits the
+anti-join delete separately. It is exact for that key snapshot but can be expensive on a large
+table. Omit the flag on frequent runs and schedule reconciliation separately when appropriate.
 
 For a pre-created target or lower-level transport experiments, `mirror copy` remains available:
 

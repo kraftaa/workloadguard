@@ -34,8 +34,9 @@ promising a complete replication system:
    slices done, with durable per-table resume; custom types, generated columns, cross-table source
    consistency, and production schema fidelity remain explicit limitations)*
 5. **Indexed incremental mode:** primary-key upserts using an explicitly approved watermark,
-   with separate delete reconciliation. *(first one-table slice done: indexed `timestamptz`
-   polling, atomic cursor/upsert state, idempotent run IDs, and explicit full-key reconciliation)*
+   with separate delete reconciliation. *(one-table slice done: indexed `timestamptz` polling,
+   bounded resumable upsert chunks, pressure-aware sizing, atomic cursor/checkpoint state,
+   idempotent run IDs, and explicit full-key reconciliation)*
 6. **CDC integration:** consume an existing logical-decoding setup before attempting to create
    or operate replication slots automatically.
 

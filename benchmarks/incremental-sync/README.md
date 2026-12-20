@@ -3,10 +3,11 @@
 This disposable Docker test verifies the release-critical incremental path:
 
 - automatic target creation followed by indexed `timestamptz` upserts;
-- an upsert failure that leaves both target rows and the durable cursor unchanged;
-- retry with the same run ID after correcting the target constraint;
+- a second-chunk upsert failure that preserves exactly the first chunk and its cursor checkpoint;
+- retry with the same run ID after correcting the target constraint, starting at that checkpoint;
 - explicit full-key delete reconciliation;
-- exact source/target content comparison and idempotent completed-run replay.
+- exact source/target content comparison and idempotent completed-run replay;
+- deterministic adaptive chunk growth from 2 to 4 to 8 rows under low synthetic pressure.
 
 Run it locally:
 

@@ -1,11 +1,16 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgConnection, Row};
+use sqlx::{Connection, PgConnection};
+
+use crate::{
+    controller::{AdmissionDecision, Controller, DecisionReason},
+    metrics::PressureCollector,
+};
 
 const COPY_BATCH_BYTES: usize = 1024 * 1024;
 
@@ -22,6 +27,11 @@ pub struct SyncOptions {
     pub lookback_seconds: i64,
     pub reconcile_deletes: bool,
     pub run_id: String,
+    pub initial_chunk_rows: u64,
+    pub min_chunk_rows: u64,
+    pub max_chunk_rows: u64,
+    pub target_chunk_seconds: f64,
+    pub metrics_interval_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +47,19 @@ pub struct SyncResult {
     pub rows_deleted: u64,
     pub reconcile_deletes: bool,
     pub replayed_run: bool,
+    pub chunks_completed: u64,
+    pub adaptive: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncChunkResult {
+    pub lower_watermark: DateTime<Utc>,
+    pub upper_watermark: DateTime<Utc>,
+    pub requested_rows: u64,
+    pub rows_staged: u64,
+    pub rows_upserted: u64,
+    pub duration_ms: u64,
+    pub decision: Option<AdmissionDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -56,23 +79,55 @@ pub async fn preflight_source(options: &SyncOptions) -> Result<()> {
     table_columns(&mut source, &options.source_schema, &options.source_table)
         .await
         .context("inspect incremental sync source")?;
-    let primary_key =
+    let source_primary_key =
         primary_key(&mut source, &options.source_schema, &options.source_table).await?;
-    if primary_key.is_empty() {
+    if source_primary_key.is_empty() {
         bail!("incremental sync requires a source primary key");
     }
     verify_watermark(&mut source, options).await
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct ChunkRunRow {
+    sync_key: String,
+    source_identity: String,
+    lower_watermark: DateTime<Utc>,
+    next_watermark: DateTime<Utc>,
+    upper_watermark: DateTime<Utc>,
+    status: String,
+    rows_staged: i64,
+    rows_upserted: i64,
+    rows_deleted: i64,
+    chunks_completed: i64,
+    reconcile_deletes: bool,
+    adaptive: bool,
+    initial_chunk_rows: i64,
+    min_chunk_rows: i64,
+    max_chunk_rows: i64,
+    target_chunk_seconds: f64,
+    next_chunk_rows: i64,
+}
+
 pub async fn run(options: &SyncOptions) -> Result<SyncResult> {
+    run_chunked(options, None, None).await
+}
+
+pub async fn run_chunked(
+    options: &SyncOptions,
+    collector: Option<&dyn PressureCollector>,
+    mut controller: Option<&mut Controller>,
+) -> Result<SyncResult> {
     validate_options(options)?;
+    if collector.is_some() != controller.is_some() {
+        bail!("adaptive incremental sync requires both a pressure collector and controller");
+    }
+    let adaptive = collector.is_some();
     let mut source = PgConnection::connect(&options.source)
         .await
-        .context("connect to incremental sync source")?;
+        .context("connect to chunked incremental sync source")?;
     let mut target = PgConnection::connect(&options.target)
         .await
-        .context("connect to incremental sync target")?;
-
+        .context("connect to chunked incremental sync target")?;
     verify_servers(&mut source, &mut target).await?;
     let source_identity = database_identity(&mut source).await?;
     let target_identity = database_identity(&mut target).await?;
@@ -83,13 +138,13 @@ pub async fn run(options: &SyncOptions) -> Result<SyncResult> {
         bail!("source and target resolve to the same physical database table");
     }
 
-    let source_columns = table_columns(&mut source, &options.source_schema, &options.source_table)
+    let columns = table_columns(&mut source, &options.source_schema, &options.source_table)
         .await
         .context("inspect incremental sync source")?;
     let target_columns = table_columns(&mut target, &options.target_schema, &options.target_table)
         .await
         .context("inspect incremental sync target")?;
-    verify_columns(&source_columns, &target_columns)?;
+    verify_columns(&columns, &target_columns)?;
     let source_primary_key =
         primary_key(&mut source, &options.source_schema, &options.source_table).await?;
     let target_primary_key =
@@ -99,14 +154,79 @@ pub async fn run(options: &SyncOptions) -> Result<SyncResult> {
     }
     verify_watermark(&mut source, options).await?;
 
+    let sync_key = sync_manifest_key(options, &columns, &source_primary_key)?;
+    ensure_state_schema(&mut target).await?;
+    ensure_chunked_state_schema(&mut target).await?;
+    let proposed_upper: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut source)
+        .await?;
+    let mut run = prepare_chunked_run(
+        &mut target,
+        options,
+        &source_identity,
+        &sync_key,
+        &source_primary_key,
+        proposed_upper,
+        adaptive,
+    )
+    .await?;
+    if run.status == "completed" {
+        return chunked_result(options, &run, true);
+    }
+
+    while run.next_watermark < run.upper_watermark {
+        let decision =
+            if let (Some(collector), Some(controller)) = (collector, controller.as_deref_mut()) {
+                loop {
+                    let metrics = collector.collect().await?;
+                    let decision = controller.evaluate(&metrics, Utc::now());
+                    if decision.allowed_concurrency > 0 {
+                        break Some(decision);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        options.metrics_interval_seconds,
+                    ))
+                    .await;
+                }
+            } else {
+                None
+            };
+        execute_incremental_chunk(
+            &mut source,
+            &mut target,
+            options,
+            &sync_key,
+            &columns,
+            &source_primary_key,
+            &run,
+            decision,
+        )
+        .await?;
+        run = load_chunked_run(&mut target, &options.run_id)
+            .await?
+            .context("incremental chunk run disappeared after checkpoint")?;
+    }
+
+    finish_chunked_run(&mut source, &mut target, options, &source_primary_key).await?;
+    run = load_chunked_run(&mut target, &options.run_id)
+        .await?
+        .context("incremental chunk run disappeared after completion")?;
+    chunked_result(options, &run, false)
+}
+
+fn sync_manifest_key(
+    options: &SyncOptions,
+    columns: &[Column],
+    primary_key: &[String],
+) -> Result<String> {
     let manifest = serde_json::json!({
         "source_schema": options.source_schema,
         "source_table": options.source_table,
         "target_schema": options.target_schema,
         "target_table": options.target_table,
         "watermark_column": options.watermark_column,
-        "primary_key": source_primary_key,
-        "columns": source_columns.iter().map(|column| serde_json::json!({
+        "primary_key": primary_key,
+        "columns": columns.iter().map(|column| serde_json::json!({
             "name": column.name,
             "type": column.data_type,
             "not_null": column.not_null,
@@ -114,155 +234,199 @@ pub async fn run(options: &SyncOptions) -> Result<SyncResult> {
     });
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&manifest)?);
-    let sync_key = format!("{:x}", digest.finalize());
+    Ok(format!("{:x}", digest.finalize()))
+}
 
-    ensure_state_schema(&mut target).await?;
-    sqlx::query("BEGIN").execute(&mut target).await?;
-    let transaction_result = run_transaction(
-        &mut source,
-        &mut target,
-        options,
-        &source_identity,
-        &sync_key,
-        &source_columns,
-        &source_primary_key,
-    )
-    .await;
-    match transaction_result {
-        Ok(result) => {
-            sqlx::query("COMMIT")
-                .execute(&mut target)
-                .await
-                .context("commit incremental sync target transaction")?;
-            Ok(result)
+async fn prepare_chunked_run(
+    target: &mut PgConnection,
+    options: &SyncOptions,
+    source_identity: &str,
+    sync_key: &str,
+    primary_key: &[String],
+    proposed_upper: DateTime<Utc>,
+    adaptive: bool,
+) -> Result<ChunkRunRow> {
+    sqlx::query("BEGIN").execute(&mut *target).await?;
+    let result = async {
+        lock_sync_target(target, options).await?;
+        if let Some(run) = load_chunked_run(target, &options.run_id).await? {
+            verify_chunked_run(&run, options, source_identity, sync_key, adaptive)?;
+            return Ok(run);
+        }
+        let unfinished: Option<String> = sqlx::query_scalar("SELECT run_id FROM workloadguard.incremental_sync_chunk_runs WHERE sync_key = $1 AND status = 'running' LIMIT 1")
+            .bind(sync_key)
+            .fetch_optional(&mut *target)
+            .await?;
+        if let Some(run_id) = unfinished {
+            bail!("incremental sync has unfinished run {run_id}; resume it before starting a new run");
+        }
+        let conflicting_key: Option<String> = sqlx::query_scalar("SELECT sync_key FROM workloadguard.incremental_sync_state WHERE target_schema = $1 AND target_table = $2 AND sync_key <> $3")
+            .bind(&options.target_schema)
+            .bind(&options.target_table)
+            .bind(sync_key)
+            .fetch_optional(&mut *target)
+            .await?;
+        if conflicting_key.is_some() {
+            bail!("target table already has incremental state for a different sync definition");
+        }
+        sqlx::query("INSERT INTO workloadguard.incremental_sync_state (sync_key, source_identity, source_schema, source_table, target_schema, target_table, watermark_column, primary_key, next_watermark) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (sync_key) DO NOTHING")
+            .bind(sync_key)
+            .bind(source_identity)
+            .bind(&options.source_schema)
+            .bind(&options.source_table)
+            .bind(&options.target_schema)
+            .bind(&options.target_table)
+            .bind(&options.watermark_column)
+            .bind(primary_key)
+            .bind(options.initial_watermark)
+            .execute(&mut *target)
+            .await?;
+        let state: (String, DateTime<Utc>) = sqlx::query_as("SELECT source_identity, next_watermark FROM workloadguard.incremental_sync_state WHERE sync_key = $1 FOR UPDATE")
+            .bind(sync_key)
+            .fetch_one(&mut *target)
+            .await?;
+        if state.0 != source_identity {
+            bail!("incremental sync source database identity changed; rebuild with new state");
+        }
+        if proposed_upper < state.1 {
+            bail!("source clock moved behind the stored incremental watermark");
+        }
+        let lower = state.1.checked_sub_signed(Duration::seconds(options.lookback_seconds)).unwrap_or(DateTime::<Utc>::MIN_UTC);
+        sqlx::query("INSERT INTO workloadguard.incremental_sync_chunk_runs (run_id, sync_key, source_identity, lower_watermark, next_watermark, upper_watermark, status, reconcile_deletes, adaptive, initial_chunk_rows, min_chunk_rows, max_chunk_rows, target_chunk_seconds, next_chunk_rows) VALUES ($1,$2,$3,$4,$4,$5,'running',$6,$7,$8,$9,$10,$11,$8)")
+            .bind(&options.run_id)
+            .bind(sync_key)
+            .bind(source_identity)
+            .bind(lower)
+            .bind(proposed_upper)
+            .bind(options.reconcile_deletes)
+            .bind(adaptive)
+            .bind(i64::try_from(options.initial_chunk_rows).context("initial chunk rows exceed i64")?)
+            .bind(i64::try_from(options.min_chunk_rows).context("minimum chunk rows exceed i64")?)
+            .bind(i64::try_from(options.max_chunk_rows).context("maximum chunk rows exceed i64")?)
+            .bind(options.target_chunk_seconds)
+            .execute(&mut *target)
+            .await?;
+        load_chunked_run(target, &options.run_id).await?.context("created incremental chunk run is missing")
+    }.await;
+    match result {
+        Ok(run) => {
+            sqlx::query("COMMIT").execute(target).await?;
+            Ok(run)
         }
         Err(error) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut source).await;
-            let _ = sqlx::query("ROLLBACK").execute(&mut target).await;
+            let _ = sqlx::query("ROLLBACK").execute(target).await;
             Err(error)
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_transaction(
+async fn execute_incremental_chunk(
     source: &mut PgConnection,
     target: &mut PgConnection,
     options: &SyncOptions,
-    source_identity: &str,
     sync_key: &str,
     columns: &[Column],
     primary_key: &[String],
-) -> Result<SyncResult> {
-    let lock_name = format!(
-        "workloadguard:incremental-sync:{}.{}",
-        options.target_schema, options.target_table
-    );
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(lock_name)
-        .execute(&mut *target)
-        .await?;
-
-    if let Some(result) = load_completed_run(target, options, source_identity, sync_key).await? {
-        return Ok(result);
-    }
-    let conflicting_key: Option<String> = sqlx::query_scalar(
-        "SELECT sync_key FROM workloadguard.incremental_sync_state WHERE target_schema = $1 AND target_table = $2 AND sync_key <> $3",
-    )
-    .bind(&options.target_schema)
-    .bind(&options.target_table)
-    .bind(sync_key)
-    .fetch_optional(&mut *target)
-    .await?;
-    if conflicting_key.is_some() {
-        bail!(
-            "target table already has incremental state for a different source, schema, watermark, or column definition"
-        );
-    }
-
-    let stored: Option<(String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT source_identity, next_watermark FROM workloadguard.incremental_sync_state WHERE sync_key = $1 FOR UPDATE",
-    )
-    .bind(sync_key)
-    .fetch_optional(&mut *target)
-    .await?;
-    let cursor = match stored {
-        Some((identity, _)) if identity != source_identity => {
-            bail!("incremental sync source database identity changed; rebuild with new state")
+    run: &ChunkRunRow,
+    decision: Option<AdmissionDecision>,
+) -> Result<SyncChunkResult> {
+    let started = Instant::now();
+    sqlx::query("BEGIN").execute(&mut *target).await?;
+    let result = async {
+        lock_sync_target(target, options).await?;
+        let locked: (String, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as("SELECT status, next_watermark, upper_watermark FROM workloadguard.incremental_sync_chunk_runs WHERE run_id = $1 FOR UPDATE")
+            .bind(&options.run_id)
+            .fetch_one(&mut *target)
+            .await?;
+        if locked.0 != "running" || locked.1 != run.next_watermark || locked.2 != run.upper_watermark {
+            bail!("incremental chunk run position changed concurrently");
         }
-        Some((_, watermark)) => watermark,
-        None => options.initial_watermark,
-    };
-    let lower = cursor
-        .checked_sub_signed(Duration::seconds(options.lookback_seconds))
-        .unwrap_or(DateTime::<Utc>::MIN_UTC);
-
-    sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *source)
-        .await?;
-    let upper: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
-        .fetch_one(&mut *source)
-        .await?;
-    if upper < cursor {
-        bail!("source clock moved behind the stored incremental watermark");
-    }
-
-    let source_name = qualified(&options.source_schema, &options.source_table);
-    let target_name = qualified(&options.target_schema, &options.target_table);
-    let column_list = columns
-        .iter()
-        .map(|column| quote_ident(&column.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let watermark = quote_ident(&options.watermark_column);
-
-    sqlx::query(&format!(
-        "CREATE TEMP TABLE workloadguard_sync_rows (LIKE {target_name}) ON COMMIT DROP"
-    ))
-    .execute(&mut *target)
-    .await?;
-    let changes_out = format!(
-        "COPY (SELECT {column_list} FROM {source_name} WHERE {watermark} >= $quoted${}$quoted$::timestamptz AND {watermark} < $quoted${}$quoted$::timestamptz ORDER BY {watermark}) TO STDOUT WITH (FORMAT binary)",
-        lower.to_rfc3339(),
-        upper.to_rfc3339()
-    );
-    let changes_in = format!(
-        "COPY pg_temp.workloadguard_sync_rows ({column_list}) FROM STDIN WITH (FORMAT binary)"
-    );
-    let rows_staged = stream_copy(source, target, &changes_out, &changes_in)
-        .await
-        .context("stream indexed incremental rows")?;
-
-    if options.reconcile_deletes {
-        let key_columns = primary_key
-            .iter()
-            .map(|column| quote_ident(column))
-            .collect::<Vec<_>>()
-            .join(", ");
-        sqlx::query(&format!(
-            "CREATE TEMP TABLE workloadguard_sync_keys ON COMMIT DROP AS SELECT {key_columns} FROM {target_name} WITH NO DATA"
-        ))
-        .execute(&mut *target)
-        .await?;
-        let keys_out = format!(
-            "COPY (SELECT {key_columns} FROM {source_name}) TO STDOUT WITH (FORMAT binary)"
-        );
-        let keys_in = format!(
-            "COPY pg_temp.workloadguard_sync_keys ({key_columns}) FROM STDIN WITH (FORMAT binary)"
-        );
-        stream_copy(source, target, &keys_out, &keys_in)
-            .await
-            .context("stream source keys for delete reconciliation")?;
-        sqlx::query("ANALYZE pg_temp.workloadguard_sync_keys")
+        sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *source).await?;
+        let chunk_upper = next_chunk_boundary(source, options, run.next_watermark, run.upper_watermark, u64::try_from(run.next_chunk_rows)?).await?;
+        let source_name = qualified(&options.source_schema, &options.source_table);
+        let target_name = qualified(&options.target_schema, &options.target_table);
+        let column_list = columns.iter().map(|column| quote_ident(&column.name)).collect::<Vec<_>>().join(", ");
+        let watermark = quote_ident(&options.watermark_column);
+        sqlx::query(&format!("CREATE TEMP TABLE workloadguard_sync_rows (LIKE {target_name}) ON COMMIT DROP")).execute(&mut *target).await?;
+        let changes_out = format!("COPY (SELECT {column_list} FROM {source_name} WHERE {watermark} >= $quoted${}$quoted$::timestamptz AND {watermark} < $quoted${}$quoted$::timestamptz ORDER BY {watermark}) TO STDOUT WITH (FORMAT binary)", run.next_watermark.to_rfc3339(), chunk_upper.to_rfc3339());
+        let changes_in = format!("COPY pg_temp.workloadguard_sync_rows ({column_list}) FROM STDIN WITH (FORMAT binary)");
+        let rows_staged = stream_copy(source, target, &changes_out, &changes_in).await.context("stream incremental chunk")?;
+        sqlx::query("COMMIT").execute(&mut *source).await?;
+        let rows_upserted = upsert_staged(target, &target_name, &column_list, columns, primary_key).await?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let next_chunk_rows = resize_chunk_rows(options, u64::try_from(run.next_chunk_rows)?, duration_ms, decision.as_ref());
+        sqlx::query("UPDATE workloadguard.incremental_sync_state SET next_watermark = GREATEST(next_watermark, $2), updated_at = now() WHERE sync_key = $1")
+            .bind(sync_key)
+            .bind(chunk_upper)
             .execute(&mut *target)
-            .await
-            .context("analyze source keys for delete reconciliation")?;
+            .await?;
+        sqlx::query("UPDATE workloadguard.incremental_sync_chunk_runs SET next_watermark = $2, rows_staged = rows_staged + $3, rows_upserted = rows_upserted + $4, chunks_completed = chunks_completed + 1, next_chunk_rows = $5 WHERE run_id = $1 AND status = 'running'")
+            .bind(&options.run_id)
+            .bind(chunk_upper)
+            .bind(i64::try_from(rows_staged)?)
+            .bind(i64::try_from(rows_upserted)?)
+            .bind(i64::try_from(next_chunk_rows)?)
+            .execute(&mut *target)
+            .await?;
+        sqlx::query("INSERT INTO workloadguard.incremental_sync_chunks (run_id, lower_watermark, upper_watermark, requested_rows, rows_staged, rows_upserted, duration_ms) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+            .bind(&options.run_id)
+            .bind(run.next_watermark)
+            .bind(chunk_upper)
+            .bind(run.next_chunk_rows)
+            .bind(i64::try_from(rows_staged)?)
+            .bind(i64::try_from(rows_upserted)?)
+            .bind(i64::try_from(duration_ms)?)
+            .execute(&mut *target)
+            .await?;
+        Ok(SyncChunkResult { lower_watermark: run.next_watermark, upper_watermark: chunk_upper, requested_rows: u64::try_from(run.next_chunk_rows)?, rows_staged, rows_upserted, duration_ms, decision })
+    }.await;
+    match result {
+        Ok(chunk) => {
+            sqlx::query("COMMIT").execute(target).await?;
+            Ok(chunk)
+        }
+        Err(error) => {
+            let _ = sqlx::query("ROLLBACK").execute(source).await;
+            let _ = sqlx::query("ROLLBACK").execute(target).await;
+            Err(error)
+        }
     }
-    sqlx::query("COMMIT")
-        .execute(&mut *source)
-        .await
-        .context("finish incremental source snapshot")?;
+}
 
+async fn next_chunk_boundary(
+    source: &mut PgConnection,
+    options: &SyncOptions,
+    lower: DateTime<Utc>,
+    upper: DateTime<Utc>,
+    chunk_rows: u64,
+) -> Result<DateTime<Utc>> {
+    let source_name = qualified(&options.source_schema, &options.source_table);
+    let watermark = quote_ident(&options.watermark_column);
+    let boundary: Option<DateTime<Utc>> = sqlx::query_scalar(&format!("SELECT {watermark} FROM {source_name} WHERE {watermark} >= $1 AND {watermark} < $2 ORDER BY {watermark} OFFSET $3 LIMIT 1"))
+        .bind(lower)
+        .bind(upper)
+        .bind(i64::try_from(chunk_rows)?)
+        .fetch_optional(&mut *source)
+        .await?;
+    match boundary {
+        Some(boundary) if boundary > lower => Ok(boundary),
+        Some(_) => Ok(sqlx::query_scalar(&format!("SELECT COALESCE(min({watermark}) FILTER (WHERE {watermark} > $1), $2) FROM {source_name} WHERE {watermark} < $2"))
+            .bind(lower)
+            .bind(upper)
+            .fetch_one(source)
+            .await?),
+        None => Ok(upper),
+    }
+}
+
+async fn upsert_staged(
+    target: &mut PgConnection,
+    target_name: &str,
+    column_list: &str,
+    columns: &[Column],
+    primary_key: &[String],
+) -> Result<u64> {
     let conflict_columns = primary_key
         .iter()
         .map(|column| quote_ident(column))
@@ -277,115 +441,159 @@ async fn run_transaction(
             format!("{name} = EXCLUDED.{name}")
         })
         .collect::<Vec<_>>();
-    let conflict_action = if updates.is_empty() {
-        "DO NOTHING".to_string()
+    let action = if updates.is_empty() {
+        "DO NOTHING".into()
     } else {
         format!("DO UPDATE SET {}", updates.join(", "))
     };
-    let upsert = sqlx::query(&format!(
-        "INSERT INTO {target_name} ({column_list}) SELECT {column_list} FROM pg_temp.workloadguard_sync_rows WHERE true ON CONFLICT ({conflict_columns}) {conflict_action}"
-    ))
-    .execute(&mut *target)
-    .await
-    .context("upsert incremental rows into target")?;
-
-    let rows_deleted = if options.reconcile_deletes {
-        let key_match = primary_key
-            .iter()
-            .map(|column| {
-                let name = quote_ident(column);
-                format!("source_keys.{name} = target_rows.{name}")
-            })
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        sqlx::query(&format!(
-            "DELETE FROM {target_name} AS target_rows WHERE NOT EXISTS (SELECT 1 FROM pg_temp.workloadguard_sync_keys AS source_keys WHERE {key_match})"
-        ))
-        .execute(&mut *target)
+    Ok(sqlx::query(&format!("INSERT INTO {target_name} ({column_list}) SELECT {column_list} FROM pg_temp.workloadguard_sync_rows WHERE true ON CONFLICT ({conflict_columns}) {action}"))
+        .execute(target)
         .await
-        .context("reconcile target deletes")?
-        .rows_affected()
-    } else {
-        0
-    };
-
-    sqlx::query("INSERT INTO workloadguard.incremental_sync_state (sync_key, source_identity, source_schema, source_table, target_schema, target_table, watermark_column, primary_key, next_watermark) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (sync_key) DO UPDATE SET next_watermark = EXCLUDED.next_watermark, updated_at = now()")
-        .bind(sync_key)
-        .bind(source_identity)
-        .bind(&options.source_schema)
-        .bind(&options.source_table)
-        .bind(&options.target_schema)
-        .bind(&options.target_table)
-        .bind(&options.watermark_column)
-        .bind(primary_key)
-        .bind(upper)
-        .execute(&mut *target)
-        .await?;
-    sqlx::query("INSERT INTO workloadguard.incremental_sync_runs (run_id, sync_key, lower_watermark, upper_watermark, rows_staged, rows_upserted, rows_deleted, reconcile_deletes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-        .bind(&options.run_id)
-        .bind(sync_key)
-        .bind(lower)
-        .bind(upper)
-        .bind(i64::try_from(rows_staged).context("staged row count exceeds i64")?)
-        .bind(i64::try_from(upsert.rows_affected()).context("upsert row count exceeds i64")?)
-        .bind(i64::try_from(rows_deleted).context("delete row count exceeds i64")?)
-        .bind(options.reconcile_deletes)
-        .execute(&mut *target)
-        .await?;
-
-    Ok(SyncResult {
-        run_id: options.run_id.clone(),
-        sync_key: sync_key.into(),
-        source: format!("{}.{}", options.source_schema, options.source_table),
-        target: format!("{}.{}", options.target_schema, options.target_table),
-        lower_watermark: lower,
-        upper_watermark: upper,
-        rows_staged,
-        rows_upserted: upsert.rows_affected(),
-        rows_deleted,
-        reconcile_deletes: options.reconcile_deletes,
-        replayed_run: false,
-    })
+        .context("upsert incremental chunk")?
+        .rows_affected())
 }
 
-async fn load_completed_run(
+async fn finish_chunked_run(
+    source: &mut PgConnection,
     target: &mut PgConnection,
+    options: &SyncOptions,
+    primary_key: &[String],
+) -> Result<()> {
+    sqlx::query("BEGIN").execute(&mut *target).await?;
+    let result = async {
+        lock_sync_target(target, options).await?;
+        let run: (String, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as("SELECT status, next_watermark, upper_watermark FROM workloadguard.incremental_sync_chunk_runs WHERE run_id = $1 FOR UPDATE")
+            .bind(&options.run_id)
+            .fetch_one(&mut *target)
+            .await?;
+        if run.0 == "completed" {
+            return Ok(());
+        }
+        if run.1 != run.2 {
+            bail!("cannot reconcile deletes before every incremental chunk is checkpointed");
+        }
+        let rows_deleted = if options.reconcile_deletes {
+            sqlx::query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *source).await?;
+            let source_name = qualified(&options.source_schema, &options.source_table);
+            let target_name = qualified(&options.target_schema, &options.target_table);
+            let keys = primary_key.iter().map(|column| quote_ident(column)).collect::<Vec<_>>().join(", ");
+            sqlx::query(&format!("CREATE TEMP TABLE workloadguard_sync_keys ON COMMIT DROP AS SELECT {keys} FROM {target_name} WITH NO DATA")).execute(&mut *target).await?;
+            let copy_out = format!("COPY (SELECT {keys} FROM {source_name}) TO STDOUT WITH (FORMAT binary)");
+            let copy_in = format!("COPY pg_temp.workloadguard_sync_keys ({keys}) FROM STDIN WITH (FORMAT binary)");
+            stream_copy(source, target, &copy_out, &copy_in).await?;
+            sqlx::query("COMMIT").execute(&mut *source).await?;
+            sqlx::query("ANALYZE pg_temp.workloadguard_sync_keys").execute(&mut *target).await?;
+            let matches = primary_key.iter().map(|column| {
+                let name = quote_ident(column);
+                format!("source_keys.{name} = target_rows.{name}")
+            }).collect::<Vec<_>>().join(" AND ");
+            sqlx::query(&format!("DELETE FROM {target_name} AS target_rows WHERE NOT EXISTS (SELECT 1 FROM pg_temp.workloadguard_sync_keys AS source_keys WHERE {matches})"))
+                .execute(&mut *target).await?.rows_affected()
+        } else { 0 };
+        sqlx::query("UPDATE workloadguard.incremental_sync_chunk_runs SET status = 'completed', rows_deleted = $2, completed_at = now() WHERE run_id = $1")
+            .bind(&options.run_id)
+            .bind(i64::try_from(rows_deleted)?)
+            .execute(&mut *target)
+            .await?;
+        Ok(())
+    }.await;
+    match result {
+        Ok(()) => {
+            sqlx::query("COMMIT").execute(target).await?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = sqlx::query("ROLLBACK").execute(source).await;
+            let _ = sqlx::query("ROLLBACK").execute(target).await;
+            Err(error)
+        }
+    }
+}
+
+async fn lock_sync_target(target: &mut PgConnection, options: &SyncOptions) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "workloadguard:incremental-sync:{}.{}",
+            options.target_schema, options.target_table
+        ))
+        .execute(target)
+        .await?;
+    Ok(())
+}
+
+fn verify_chunked_run(
+    run: &ChunkRunRow,
     options: &SyncOptions,
     source_identity: &str,
     sync_key: &str,
-) -> Result<Option<SyncResult>> {
-    let row = sqlx::query("SELECT runs.sync_key, state.source_identity, runs.lower_watermark, runs.upper_watermark, runs.rows_staged, runs.rows_upserted, runs.rows_deleted, runs.reconcile_deletes FROM workloadguard.incremental_sync_runs AS runs JOIN workloadguard.incremental_sync_state AS state ON state.sync_key = runs.sync_key WHERE runs.run_id = $1")
-        .bind(&options.run_id)
-        .fetch_optional(&mut *target)
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let existing_key: String = row.try_get("sync_key")?;
-    if existing_key != sync_key {
-        bail!("incremental sync run id already belongs to a different sync definition");
+    adaptive: bool,
+) -> Result<()> {
+    if run.sync_key != sync_key || run.source_identity != source_identity {
+        bail!("incremental sync run id belongs to a different source or sync definition");
     }
-    if row.try_get::<String, _>("source_identity")? != source_identity {
-        bail!("incremental sync source database identity changed");
-    }
-    if row.try_get::<bool, _>("reconcile_deletes")? != options.reconcile_deletes {
+    if run.reconcile_deletes != options.reconcile_deletes
+        || run.adaptive != adaptive
+        || run.initial_chunk_rows != i64::try_from(options.initial_chunk_rows)?
+        || run.min_chunk_rows != i64::try_from(options.min_chunk_rows)?
+        || run.max_chunk_rows != i64::try_from(options.max_chunk_rows)?
+        || (run.target_chunk_seconds - options.target_chunk_seconds).abs() > f64::EPSILON
+    {
         bail!(
-            "incremental sync run id was completed with a different delete-reconciliation setting"
+            "incremental sync run id was started with different chunk or reconciliation settings"
         );
     }
-    Ok(Some(SyncResult {
+    Ok(())
+}
+
+async fn load_chunked_run(target: &mut PgConnection, run_id: &str) -> Result<Option<ChunkRunRow>> {
+    sqlx::query_as("SELECT sync_key, source_identity, lower_watermark, next_watermark, upper_watermark, status, rows_staged, rows_upserted, rows_deleted, chunks_completed, reconcile_deletes, adaptive, initial_chunk_rows, min_chunk_rows, max_chunk_rows, target_chunk_seconds, next_chunk_rows FROM workloadguard.incremental_sync_chunk_runs WHERE run_id = $1")
+        .bind(run_id)
+        .fetch_optional(target)
+        .await
+        .context("load incremental chunk run")
+}
+
+fn chunked_result(options: &SyncOptions, run: &ChunkRunRow, replayed: bool) -> Result<SyncResult> {
+    Ok(SyncResult {
         run_id: options.run_id.clone(),
-        sync_key: sync_key.into(),
+        sync_key: run.sync_key.clone(),
         source: format!("{}.{}", options.source_schema, options.source_table),
         target: format!("{}.{}", options.target_schema, options.target_table),
-        lower_watermark: row.try_get("lower_watermark")?,
-        upper_watermark: row.try_get("upper_watermark")?,
-        rows_staged: u64::try_from(row.try_get::<i64, _>("rows_staged")?)?,
-        rows_upserted: u64::try_from(row.try_get::<i64, _>("rows_upserted")?)?,
-        rows_deleted: u64::try_from(row.try_get::<i64, _>("rows_deleted")?)?,
-        reconcile_deletes: row.try_get("reconcile_deletes")?,
-        replayed_run: true,
-    }))
+        lower_watermark: run.lower_watermark,
+        upper_watermark: run.upper_watermark,
+        rows_staged: u64::try_from(run.rows_staged)?,
+        rows_upserted: u64::try_from(run.rows_upserted)?,
+        rows_deleted: u64::try_from(run.rows_deleted)?,
+        reconcile_deletes: run.reconcile_deletes,
+        replayed_run: replayed,
+        chunks_completed: u64::try_from(run.chunks_completed)?,
+        adaptive: run.adaptive,
+    })
+}
+
+fn resize_chunk_rows(
+    options: &SyncOptions,
+    current: u64,
+    duration_ms: u64,
+    decision: Option<&AdmissionDecision>,
+) -> u64 {
+    if decision.is_none() {
+        return current;
+    }
+    if decision.is_some_and(|item| item.reason == DecisionReason::UnderPressure) {
+        return (current / 2).max(options.min_chunk_rows);
+    }
+    let elapsed = (duration_ms as f64 / 1000.0).max(0.001);
+    let factor = (options.target_chunk_seconds / elapsed).clamp(0.5, 2.0);
+    ((current as f64 * factor).round() as u64).clamp(options.min_chunk_rows, options.max_chunk_rows)
+}
+
+async fn ensure_chunked_state_schema(target: &mut PgConnection) -> Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.incremental_sync_chunk_runs (run_id text PRIMARY KEY, sync_key text NOT NULL REFERENCES workloadguard.incremental_sync_state(sync_key), source_identity text NOT NULL, lower_watermark timestamptz NOT NULL, next_watermark timestamptz NOT NULL, upper_watermark timestamptz NOT NULL, status text NOT NULL CHECK (status IN ('running','completed')), rows_staged bigint NOT NULL DEFAULT 0 CHECK (rows_staged >= 0), rows_upserted bigint NOT NULL DEFAULT 0 CHECK (rows_upserted >= 0), rows_deleted bigint NOT NULL DEFAULT 0 CHECK (rows_deleted >= 0), chunks_completed bigint NOT NULL DEFAULT 0 CHECK (chunks_completed >= 0), reconcile_deletes boolean NOT NULL, adaptive boolean NOT NULL, initial_chunk_rows bigint NOT NULL, min_chunk_rows bigint NOT NULL, max_chunk_rows bigint NOT NULL, target_chunk_seconds double precision NOT NULL, next_chunk_rows bigint NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz)")
+        .execute(&mut *target).await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.incremental_sync_chunks (run_id text NOT NULL REFERENCES workloadguard.incremental_sync_chunk_runs(run_id), lower_watermark timestamptz NOT NULL, upper_watermark timestamptz NOT NULL, requested_rows bigint NOT NULL, rows_staged bigint NOT NULL, rows_upserted bigint NOT NULL, duration_ms bigint NOT NULL, completed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(run_id, lower_watermark))")
+        .execute(target).await?;
+    Ok(())
 }
 
 async fn ensure_state_schema(target: &mut PgConnection) -> Result<()> {
@@ -394,9 +602,6 @@ async fn ensure_state_schema(target: &mut PgConnection) -> Result<()> {
         .await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.incremental_sync_state (sync_key text PRIMARY KEY, source_identity text NOT NULL, source_schema text NOT NULL, source_table text NOT NULL, target_schema text NOT NULL, target_table text NOT NULL, watermark_column text NOT NULL, primary_key text[] NOT NULL, next_watermark timestamptz NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(target_schema, target_table))")
         .execute(&mut *target)
-        .await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS workloadguard.incremental_sync_runs (run_id text PRIMARY KEY, sync_key text NOT NULL REFERENCES workloadguard.incremental_sync_state(sync_key), lower_watermark timestamptz NOT NULL, upper_watermark timestamptz NOT NULL, rows_staged bigint NOT NULL CHECK (rows_staged >= 0), rows_upserted bigint NOT NULL CHECK (rows_upserted >= 0), rows_deleted bigint NOT NULL CHECK (rows_deleted >= 0), reconcile_deletes boolean NOT NULL, completed_at timestamptz NOT NULL DEFAULT now())")
-        .execute(target)
         .await?;
     Ok(())
 }
@@ -576,6 +781,16 @@ fn validate_options(options: &SyncOptions) -> Result<()> {
     if options.lookback_seconds < 0 {
         bail!("--lookback-seconds cannot be negative");
     }
+    if options.initial_chunk_rows == 0
+        || options.min_chunk_rows == 0
+        || options.min_chunk_rows > options.initial_chunk_rows
+        || options.initial_chunk_rows > options.max_chunk_rows
+        || !options.target_chunk_seconds.is_finite()
+        || options.target_chunk_seconds <= 0.0
+        || options.metrics_interval_seconds == 0
+    {
+        bail!("incremental sync chunk settings are invalid");
+    }
     Ok(())
 }
 
@@ -598,7 +813,33 @@ mod tests {
 
     #[test]
     fn rejects_negative_lookback() {
-        let options = SyncOptions {
+        let mut options = options();
+        options.lookback_seconds = -1;
+        assert!(validate_options(&options).is_err());
+    }
+
+    #[test]
+    fn adaptive_chunks_shrink_under_pressure_and_grow_when_fast() {
+        let mut options = options();
+        options.min_chunk_rows = 25;
+        options.max_chunk_rows = 400;
+        let pressure = AdmissionDecision {
+            observed_at: Utc::now(),
+            previous_limit: 2,
+            allowed_concurrency: 1,
+            reason: DecisionReason::UnderPressure,
+            detail: "test".into(),
+        };
+        assert_eq!(resize_chunk_rows(&options, 100, 1_000, Some(&pressure)), 50);
+        let spare = AdmissionDecision {
+            reason: DecisionReason::SpareCapacity,
+            ..pressure
+        };
+        assert_eq!(resize_chunk_rows(&options, 100, 500, Some(&spare)), 200);
+    }
+
+    fn options() -> SyncOptions {
+        SyncOptions {
             source: "source".into(),
             target: "target".into(),
             source_schema: "public".into(),
@@ -607,10 +848,14 @@ mod tests {
             target_table: "events".into(),
             watermark_column: "updated_at".into(),
             initial_watermark: DateTime::<Utc>::UNIX_EPOCH,
-            lookback_seconds: -1,
+            lookback_seconds: 0,
             reconcile_deletes: false,
             run_id: "run".into(),
-        };
-        assert!(validate_options(&options).is_err());
+            initial_chunk_rows: 100,
+            min_chunk_rows: 100,
+            max_chunk_rows: 100,
+            target_chunk_seconds: 2.0,
+            metrics_interval_seconds: 1,
+        }
     }
 }
