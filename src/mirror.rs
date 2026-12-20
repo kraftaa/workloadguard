@@ -131,9 +131,10 @@ LEFT JOIN LATERAL (
     WHERE i.indrelid = c.oid
       AND i.indisvalid
       AND i.indisready
+      AND i.indpred IS NULL
       AND key_column.ordinality = 1
       AND a.attname IN ('updated_at', 'modified_at', 'last_updated_at')
-      AND a.atttypid IN ('timestamp'::regtype, 'timestamptz'::regtype)
+      AND a.atttypid = 'timestamptz'::regtype
     ORDER BY CASE a.attname
         WHEN 'updated_at' THEN 1
         WHEN 'modified_at' THEN 2

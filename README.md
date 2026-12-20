@@ -77,6 +77,33 @@ rather than copied without pressure-control boundaries. Both database roles must
 the source identity is also stored so retries cannot silently switch PostgreSQL clusters or
 databases.
 
+For a table with a reliable indexed `timestamptz` change column, run an incremental upsert and an
+explicit delete reconciliation:
+
+```bash
+workloadguard mirror sync \
+  --source "$READER_DSN" \
+  --target "$ANALYTICS_DSN" \
+  --source-schema public \
+  --source-table events \
+  --target-schema analytics \
+  --watermark-column updated_at \
+  --reconcile-deletes \
+  --run-id events-sync-001
+```
+
+The watermark must be `NOT NULL`, lead a non-partial btree or BRIN index, and be maintained on
+every insert and update. WorkloadGuard copies the selected rows into a temporary destination table,
+then commits the primary-key upsert, optional deletes, durable cursor, and completed run record in
+one target transaction. Retrying a failed run repeats the same safe operation; retrying a completed
+run ID returns its recorded result.
+
+The default five-minute lookback deliberately re-reads recent rows to cover ordinary late commits.
+It cannot protect against timestamps backdated beyond that window; choose a larger window when the
+source can commit older values. `--reconcile-deletes` streams the complete source primary-key set
+from the same repeatable-read snapshot, so it is exact for that snapshot but can be expensive on a
+large table. Omit the flag on frequent runs and schedule reconciliation separately when appropriate.
+
 For a pre-created target or lower-level transport experiments, `mirror copy` remains available:
 
 ```bash
@@ -331,6 +358,7 @@ workloadguard report --run-id UUID
 workloadguard mirror plan --source DSN --target DSN [--schema public] [--json]
 workloadguard mirror snapshot --source DSN --target DSN --source-table TABLE --immutable-source
 workloadguard mirror schema-snapshot --source DSN --target DSN --immutable-source
+workloadguard mirror sync --source DSN --target DSN --source-table TABLE --watermark-column COLUMN
 workloadguard mirror copy --source DSN --target DSN --source-table TABLE [--truncate-target]
 ```
 
@@ -349,6 +377,9 @@ For a real PostgreSQL smoke test, see [`benchmarks/README.md`](benchmarks/README
 
 The repeatable schema failure/resume test is in
 [`benchmarks/schema-snapshot/`](benchmarks/schema-snapshot/).
+
+Indexed upsert, rollback, retry, and delete reconciliation coverage is in
+[`benchmarks/incremental-sync/`](benchmarks/incremental-sync/).
 
 The first v0.3 source-protection experiment is documented in
 [`benchmarks/proof/README.md`](benchmarks/proof/README.md). It runs separate source and

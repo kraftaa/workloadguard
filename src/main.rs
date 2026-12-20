@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
@@ -18,7 +18,7 @@ use workloadguard::{
     config::Config,
     controller::Controller,
     executor::{Executor, TaskResult, validate_task_sql},
-    incremental,
+    incremental, incremental_sync,
     metrics::{PostgresCollector, PressureCollector, PressureSnapshot, StaticCollector},
     mirror::{self, PlanOptions},
     profile::Profiler,
@@ -172,6 +172,38 @@ enum MirrorCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Upsert rows selected by an indexed timestamptz watermark and optionally reconcile deletes.
+    Sync {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "public")]
+        source_schema: String,
+        #[arg(long)]
+        source_table: String,
+        #[arg(long)]
+        target_schema: Option<String>,
+        #[arg(long)]
+        target_table: Option<String>,
+        /// Explicitly approved NOT NULL timestamptz column leading a btree or BRIN index.
+        #[arg(long)]
+        watermark_column: String,
+        /// RFC 3339 lower bound used only when no durable cursor exists.
+        #[arg(long, default_value = "1970-01-01T00:00:00Z")]
+        initial_watermark: String,
+        /// Re-read this many seconds before the durable cursor to cover late commits.
+        #[arg(long, default_value_t = 300)]
+        lookback_seconds: i64,
+        /// Compare the complete source primary-key set and delete missing target rows.
+        #[arg(long)]
+        reconcile_deletes: bool,
+        /// Idempotency key; retrying a completed ID returns its recorded result.
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Experimentally stream one pre-created table through PostgreSQL binary COPY.
     Copy {
         #[arg(long)]
@@ -307,6 +339,36 @@ async fn main() -> Result<()> {
                     max_chunk_rows,
                     target_chunk_seconds,
                     immutable_source,
+                    run_id,
+                    json,
+                )
+                .await?;
+            }
+            MirrorCommand::Sync {
+                source,
+                target,
+                source_schema,
+                source_table,
+                target_schema,
+                target_table,
+                watermark_column,
+                initial_watermark,
+                lookback_seconds,
+                reconcile_deletes,
+                run_id,
+                json,
+            } => {
+                sync_table(
+                    source,
+                    target,
+                    source_schema,
+                    source_table,
+                    target_schema,
+                    target_table,
+                    watermark_column,
+                    initial_watermark,
+                    lookback_seconds,
+                    reconcile_deletes,
                     run_id,
                     json,
                 )
@@ -664,6 +726,81 @@ async fn snapshot_table(
                 result.rows_per_second
             );
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_table(
+    source: String,
+    target: String,
+    source_schema: String,
+    source_table: String,
+    target_schema: Option<String>,
+    target_table: Option<String>,
+    watermark_column: String,
+    initial_watermark: String,
+    lookback_seconds: i64,
+    reconcile_deletes: bool,
+    run_id: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let target_schema = target_schema.unwrap_or_else(|| source_schema.clone());
+    let target_table = target_table.unwrap_or_else(|| source_table.clone());
+    let initial_watermark = DateTime::parse_from_rfc3339(&initial_watermark)
+        .context("--initial-watermark must be an RFC 3339 timestamp")?
+        .with_timezone(&Utc);
+    let run_id = run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    eprintln!("incremental sync run id: {run_id}");
+
+    let options = incremental_sync::SyncOptions {
+        source: source.clone(),
+        target: target.clone(),
+        source_schema: source_schema.clone(),
+        source_table: source_table.clone(),
+        target_schema: target_schema.clone(),
+        target_table: target_table.clone(),
+        watermark_column,
+        initial_watermark,
+        lookback_seconds,
+        reconcile_deletes,
+        run_id,
+    };
+    incremental_sync::preflight_source(&options).await?;
+
+    let preparation = mirror::prepare_snapshot_target(&mirror::SnapshotTargetOptions {
+        source: source.clone(),
+        target: target.clone(),
+        source_schema: source_schema.clone(),
+        source_table: source_table.clone(),
+        target_schema: target_schema.clone(),
+        target_table: target_table.clone(),
+    })
+    .await?;
+    let result = incremental_sync::run(&options).await?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "target_preparation": preparation,
+                "sync": result,
+            }))?
+        );
+    } else if result.replayed_run {
+        println!(
+            "incremental sync {} was already completed: {} staged, {} upserted, {} deleted",
+            result.run_id, result.rows_staged, result.rows_upserted, result.rows_deleted
+        );
+    } else {
+        println!(
+            "incremental sync {} completed: {} staged, {} upserted, {} deleted; cursor advanced to {}",
+            result.run_id,
+            result.rows_staged,
+            result.rows_upserted,
+            result.rows_deleted,
+            result.upper_watermark.to_rfc3339()
+        );
     }
     Ok(())
 }

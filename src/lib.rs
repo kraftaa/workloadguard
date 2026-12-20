@@ -3,6 +3,7 @@ pub mod config;
 pub mod controller;
 pub mod executor;
 pub mod incremental;
+pub mod incremental_sync;
 pub mod metrics;
 pub mod mirror;
 pub mod profile;
